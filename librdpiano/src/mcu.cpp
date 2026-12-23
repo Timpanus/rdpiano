@@ -284,6 +284,7 @@ void Mcu::reset()
   m_cmd_sp = 0;
   std::fill(std::begin(key_count), std::end(key_count), 0);
   sustain_down = false;
+  sustain_sent = 0;  // CPU-B starts with the pedal up
 
   // We need to run the CPU for a bit before being able to send commands to it
   for (size_t i = 0; i < 1024 * 8; i++)
@@ -492,6 +493,16 @@ u8 Mcu::read_byte(u16 addr)
     {
       data_comm_bus = commands_queue.front();
       commands_queue.pop();
+
+      // First byte of a program change (0x3n): CPU-B forgets the pedal
+      // state. Re-send it if the pedal is still down.
+      if (PCD == 0xE12B && (data_comm_bus & 0xF0) == 0x30) {
+        sustain_sent = 0;
+        if (sustain_down) {
+          commands_queue.push(0x5F);
+          sustain_sent = 1;
+        }
+      }
       // printf("data\n");
     }
 
@@ -684,16 +695,22 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
   // sustain
   else if (command == 0xB && data2 == 64) {
     sustain_down = data3 >= 64;
-    commands_queue.push(0x50 | (sustain_down ? 0xF : 0x0));
+    if (sustain_sent != (int)sustain_down) {
+      commands_queue.push(0x50 | (sustain_down ? 0xF : 0x0));
+      sustain_sent = sustain_down;
+    }
   }
 
   // all sound off / reset all controllers / all notes off
   else if (command == 0xB && (data2 == 120 || data2 == 121 || data2 == 123)) {
     if (data2 != 121)
       releaseAllKeys();
-    if (data2 != 123 && sustain_down) {
+    if (data2 != 123) {
       sustain_down = false;
-      commands_queue.push(0x50);
+      if (sustain_sent != 0) {
+        commands_queue.push(0x50);
+        sustain_sent = 0;
+      }
     }
   }
 }
