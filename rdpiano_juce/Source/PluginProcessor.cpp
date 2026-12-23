@@ -495,24 +495,27 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
     int32_t sample = mcu->generate_next_sample(mode32khz);
 
-    spaceD->audioInL = sample << 5;
-    spaceD->audioInR = sample << 5;
+    // The chorus and phaser model 24-bit fixed-point DSPs with a x4 stage
+    // and saturation. Feed them 6 dB below the original << 5 / >> 6 staging
+    // (same overall gain): loud chords used to clip inside the chorus.
+    spaceD->audioInL = sample << 4;
+    spaceD->audioInR = sample << 4;
     if (*chorusEnabled) {
       spaceD->process();
     } else {
       spaceD->audioOutL = spaceD->audioInL;
       spaceD->audioOutR = spaceD->audioInR;
     }
-    spaceD->audioOutL >>= 6;
-    spaceD->audioOutR >>= 6;
+    spaceD->audioOutL >>= 5;
+    spaceD->audioOutR >>= 5;
 
     // if (*efxPhaserOnOff && *efxEnabled) {
     if (*efxEnabled) {
-      phaser->audioInL = spaceD->audioOutL << 5;
-      phaser->audioInR = spaceD->audioOutR << 5;
+      phaser->audioInL = spaceD->audioOutL << 4;
+      phaser->audioInR = spaceD->audioOutR << 4;
       phaser->process();
-      spaceD->audioOutL = phaser->audioOutL >> 6;
-      spaceD->audioOutR = phaser->audioOutR >> 6;
+      spaceD->audioOutL = phaser->audioOutL >> 5;
+      spaceD->audioOutR = phaser->audioOutR >> 5;
     }
 
     emu_sample_bufferL[i] = spaceD->audioOutL / 65536.0f * *volume;

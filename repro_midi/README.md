@@ -77,6 +77,13 @@ so the pedal state is re-sent after one if the pedal is still down.
   An interrupt cleared by another write was then lost for good, and the
   firmware counted such voices as active forever. Seen in 40/40 fuzz runs
   before, 0/40 after.
+* Loud chords clipped inside the chorus: its model is a 24-bit fixed-point
+  DSP with a x4 stage, and the plugin fed it with no headroom (input
+  `sample << 5`, output `>> 6`). Now `<< 4` / `>> 5` for the chorus and the
+  phaser: same overall level (chorus off: bit-identical), output changes by
+  71-86 dB below the music otherwise, and no clipping left in any test
+  render (Chopin "Revolutionary": 115 clipped samples before). The remaining
+  one-step clamps in the chorus LFO at the extreme of its sweep are harmless.
 * `prepareToPlay` sized the emulator buffer with an inverted ratio: below
   ~32 kHz host rate every block was skipped and the plugin was silent. It also
   leaked its buffers on every call, and the resamplers were never freed.

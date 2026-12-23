@@ -28,6 +28,7 @@
 //   --dedupe-pedal  pass only sustain-pedal state changes (diagnostic; the
 //                   emulator now does this itself)
 //   --cycles        cycle-accurate CPU timing (Mcu::cycle_accurate)
+//   --dump-raw F    write the emulator output (int32 samples) to F
 // Each run also reports audible voice steals, and how many of them happened
 // while another voice of the patch was silent (needless cut-offs).
 //   --settle S      seconds to wait after the final release (default 3)
@@ -314,7 +315,10 @@ struct Sim {
   // Count MIDI-command (timer input-capture) interrupts that start while a
   // previous command handler is still running (hdlr_TMR_IC at $E121, which
   // always leaves through the RTI at $E156).
+  FILE *rawDump = nullptr;  // --dump-raw F: emulator output as int32 samples
   int cmdDepth = 0;
+  int64_t peakAbs = 0;
+  uint64_t over24 = 0, overInt32 = 0;
   int steals = 0, needlessSteals = 0;
   uint64_t nestedCmds = 0;
   double firstNestT = -1;
@@ -393,8 +397,17 @@ struct Sim {
       if (traceVoice >= 0) traceCheck(pc);
     }
     if (!cycleMode) mcu->m_icount = 0;
+    if (rawDump) fwrite(&s, sizeof s, 1, rawDump);
     samples++;
     simT += 1.0 / srcRate;
+    {
+      // headroom statistics against the plugin's chorus (SpaceD): its input
+      // is sample << 5 in a 24-bit DSP, and its first multiply is int32 * 127
+      int64_t a = s < 0 ? -(int64_t)s : s;
+      if (a > peakAbs) peakAbs = a;
+      if ((a << 5) > 0x7fffff) over24++;
+      if ((a << 5) * 127 > 0x7fffffffLL) overInt32++;
+    }
     if (scopeTo > 0) scopeLine();
     if (record) out.push_back((float)s);
   }
@@ -536,6 +549,8 @@ struct Result {
   uint64_t nestedCmds = 0;            // MIDI command handler re-entered
   int idleCountMismatch = 0;  // silent voices the firmware still counts active
   int steals = 0, needlessSteals = 0;  // note-ons that took a sounding voice
+  int64_t peakAbs = 0;
+  uint64_t over24 = 0, overInt32 = 0, totalSamples = 0;
   double firstNestT = -1;
   double rmsTail = 0;
   bool failed() const {
@@ -1086,6 +1101,7 @@ static void writeMidiFile(const char *path, const std::vector<Ev> &evs) {
 struct Opts {
   std::string saveMid;
   bool pluginFixed = false;
+  std::string dumpRaw;
   bool dedupePedal = false;
   double scopeFrom = -1, scopeTo = -1;
   int patch = 0;
@@ -1109,6 +1125,7 @@ static Result runCase(const Roms &roms, const Opts &o,
   Sim s(roms, o.patch);
   s.exact = o.exact;
   s.pluginFixed = o.pluginFixed;
+  if (!o.dumpRaw.empty()) s.rawDump = fopen(o.dumpRaw.c_str(), "wb");
   s.dedupePedal = o.dedupePedal;
   s.hostBlock = o.block;
   s.hostRate = o.rate;
@@ -1130,8 +1147,13 @@ static Result runCase(const Roms &roms, const Opts &o,
   } else {
     s.run({}, o.settle);
   }
+  if (s.rawDump) { fclose(s.rawDump); s.rawDump = nullptr; }
   Result r = evaluate(s);
   r.nestedCmds = s.nestedCmds;
+  r.peakAbs = s.peakAbs;
+  r.over24 = s.over24;
+  r.overInt32 = s.overInt32;
+  r.totalSamples = s.samples;
   r.steals = s.steals;
   r.needlessSteals = s.needlessSteals;
   r.firstNestT = s.firstNestT;
@@ -1142,6 +1164,12 @@ static Result runCase(const Roms &roms, const Opts &o,
 }
 
 static void printResult(const Result &r) {
+  printf("emulator peak %lld (plugin output %.1f dBFS dry); samples past the "
+         "chorus 24-bit range: %llu, past its int32 multiply: %llu, of %llu\n",
+         (long long)r.peakAbs,
+         r.peakAbs ? 20 * log10(r.peakAbs / 262144.0) : -999.0,
+         (unsigned long long)r.over24, (unsigned long long)r.overInt32,
+         (unsigned long long)r.totalSamples);
   printf("audible voice steals: %d, of which %d while another voice was silent\n",
          r.steals, r.needlessSteals);
   if (r.nestedCmds)
@@ -1220,6 +1248,7 @@ int main(int argc, char **argv) {
     else if (a == "--rate") o.rate = atoi(next());
     else if (a == "--exact") o.exact = true;
     else if (a == "--plugin") o.pluginFixed = true;
+    else if (a == "--dump-raw") o.dumpRaw = next();
     else if (a == "--dedupe-pedal") o.dedupePedal = true;
     else if (a == "--scope") { o.scopeFrom = atof(next()); o.scopeTo = atof(next()); }
     else if (a == "--settle") o.settle = atof(next());
