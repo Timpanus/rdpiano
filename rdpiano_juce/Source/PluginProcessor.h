@@ -14,6 +14,7 @@
 #include "resample/libresample.h"
 #include <JuceHeader.h>
 #include <atomic>
+#include <vector>
 
 //==============================================================================
 /**
@@ -92,7 +93,20 @@ public:
   // by processBlock (audio thread)
   std::atomic<int> sourceSampleRate{0};
   int savedSourceSampleRate = 0;
-  double samplesError = 0;
+
+  // Sample-accurate timing: the emulator advances by exactly the host time
+  // (fractional frame position emuFrac), every emulator frame goes through
+  // the resampler, and its output passes a FIFO primed with a fixed latency
+  // (timingLatency host samples, reported to the host).
+  double emuFrac = 0;
+  std::vector<float> fifoL, fifoR;  // ring buffer of resampled output
+  size_t fifoRead = 0, fifoCount = 0;
+  std::vector<float> rsOutL, rsOutR;  // resampler output scratch
+  int timingLatency = 0;
+  unsigned long fifoUnderflows = 0;  // diagnostic: should stay 0
+  void resetTiming(double destRate, int srcRate);
+  void fifoPush(const float *l, const float *r, int n);
+  static double resamplerLag(double destRate, int srcRate);
 
   float *emu_sample_bufferL = 0;
   float *emu_sample_bufferR = 0;

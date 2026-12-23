@@ -343,13 +343,12 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
   // without releaseResources in between).
   releaseResources();
 
-  // Emulator frames needed per block: at most 32 kHz worth of the host block,
-  // plus the drift correction in processBlock (up to a quarter block more).
-  // This used to be samplesPerBlock * sampleRate / 32000 (inverted), which is
-  // too small below 32 kHz: every block was skipped and the plugin was silent.
+  // Emulator frames needed per block: at most 32 kHz worth of the host block
+  // (+1 for the fractional frame position). This used to be
+  // samplesPerBlock * sampleRate / 32000 (inverted), which is too small below
+  // 32 kHz: every block was skipped and the plugin was silent.
   double ratio = 32000.0 / sampleRate;
-  emu_sample_buffer_size =
-      (size_t)ceil(samplesPerBlock * ratio) + samplesPerBlock / 4 + 2;
+  emu_sample_buffer_size = (size_t)ceil(samplesPerBlock * ratio) + 2;
   emu_sample_bufferL = new float[emu_sample_buffer_size];
   emu_sample_bufferR = new float[emu_sample_buffer_size];
   emu_resampled_sample_bufferL = new float[samplesPerBlock];
@@ -375,6 +374,75 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
   const float gainDB = 8;
   *midEQ.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(
       sampleRate, midFreq, q, juce::Decibels::decibelsToGain(gainDB));
+
+  // Timing: one fixed latency for every patch (20 and 32 kHz), just above the
+  // resampler's lookahead, so note timing never depends on block size.
+  rsOutL.assign((size_t)ceil(emu_sample_buffer_size * sampleRate / 20000.0) + 256, 0.0f);
+  rsOutR.assign(rsOutL.size(), 0.0f);
+  fifoL.assign((size_t)samplesPerBlock * 2 + 8192, 0.0f);
+  fifoR.assign(fifoL.size(), 0.0f);
+  double lag = std::max(resamplerLag(sampleRate, 20000),
+                        resamplerLag(sampleRate, 32000));
+  timingLatency = (int)ceil(lag) + 4;
+  setLatencySamples(timingLatency);
+  resetTiming(sampleRate, sourceSampleRate.load());
+}
+
+// Output samples the resampler holds back (its lookahead) when it is fed a
+// stream: the most the produced output ever trails input * ratio.
+double RdPiano_juceAudioProcessor::resamplerLag(double destRate, int srcRate) {
+  double ratio = destRate / srcRate;
+  void *h = resample_open(1, ratio, ratio);
+  std::vector<float> in(64, 0.0f), out(4096);
+  double fed = 0, produced = 0, worst = 0;
+  for (int k = 0; k < 200; k++) {
+    int n = 1 + (k * 37) % 64;  // varied feed sizes, like host blocks
+    int consumed = 0;
+    while (consumed < n) {
+      int used = 0;
+      int got = resample_process(h, ratio, in.data() + consumed, n - consumed,
+                                 0, &used, out.data(), (int)out.size());
+      if (got < 0) break;
+      produced += got;
+      consumed += used;
+      if (used == 0 && got == 0) break;
+    }
+    fed += n;
+    if (k > 20) worst = std::max(worst, fed * ratio - produced);
+  }
+  resample_close(h);
+  return worst;
+}
+
+// (Re)start the resamplers for a source/destination rate pair and prime the
+// output FIFO with exactly timingLatency samples of silence.
+void RdPiano_juceAudioProcessor::resetTiming(double destRate, int srcRate) {
+  if (resampleL)
+    resample_close(resampleL);
+  if (resampleR)
+    resample_close(resampleR);
+  double ratio = destRate / srcRate;
+  resampleL = resample_open(1, ratio, ratio);
+  resampleR = resample_open(1, ratio, ratio);
+  savedDestSampleRate = (int)destRate;
+  savedSourceSampleRate = srcRate;
+  emuFrac = 0;
+  fifoRead = 0;
+  fifoCount = 0;
+  std::fill(fifoL.begin(), fifoL.end(), 0.0f);
+  std::fill(fifoR.begin(), fifoR.end(), 0.0f);
+  fifoCount = std::min((size_t)timingLatency, fifoL.size());
+}
+
+void RdPiano_juceAudioProcessor::fifoPush(const float *l, const float *r,
+                                          int n) {
+  const size_t cap = fifoL.size();
+  for (int i = 0; i < n && fifoCount < cap; i++) {
+    size_t w = (fifoRead + fifoCount) % cap;
+    fifoL[w] = l[i];
+    fifoR[w] = r[i];
+    fifoCount++;
+  }
 }
 
 void RdPiano_juceAudioProcessor::releaseResources() {
@@ -420,19 +488,8 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   // message thread)
   const int sourceSampleRate = this->sourceSampleRate.load();
 
-  double renderBufferFramesFloat =
-      (double)buffer.getNumSamples() / destSampleRate * sourceSampleRate;
-  unsigned int renderBufferFrames = ceil(renderBufferFramesFloat);
-  double currentError = renderBufferFrames - renderBufferFramesFloat;
-
-  int limit = buffer.getNumSamples() / 4;
-  if (samplesError > limit && renderBufferFrames > limit) {
-    renderBufferFrames -= limit;
-    currentError -= limit;
-  } else if (-samplesError > limit) {
-    renderBufferFrames += limit;
-    currentError += limit;
-  }
+  const int numSamples = buffer.getNumSamples();
+  const double srcPerDest = (double)sourceSampleRate / destSampleRate;
 
   auto sendToMcu = [this](const juce::MidiMessageMetadata &metadata) {
     const juce::uint8 *raw = metadata.data;
@@ -450,31 +507,35 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     buffer.clear();
   };
 
-  if (renderBufferFrames < 2 || !emu_sample_bufferL ||
-      buffer.getNumSamples() > maxBlockSize ||
-      renderBufferFrames > emu_sample_buffer_size) {
-    // the emulator did not advance: owe these frames to the following
-    // blocks (the drift correction above renders them later)
-    if (renderBufferFrames < 2)
-      samplesError -= renderBufferFramesFloat;
+  if (!emu_sample_bufferL || numSamples > maxBlockSize || fifoL.empty()) {
     skipBlock();
     return;
   }
 
-  for (size_t i = 0; i < emu_sample_buffer_size; i++) {
-    emu_sample_bufferL[i] = 0;
-    emu_sample_bufferR[i] = 0;
-  }
-  for (size_t i = 0; i < buffer.getNumSamples(); i++) {
-    emu_resampled_sample_bufferL[i] = 0;
-    emu_resampled_sample_bufferR[i] = 0;
+  // A patch with another emulator rate (20 / 32 kHz): restart the
+  // resamplers and the latency FIFO for it.
+  if (savedDestSampleRate != (int)destSampleRate ||
+      savedSourceSampleRate != sourceSampleRate)
+    resetTiming(destSampleRate, sourceSampleRate);
+
+  // Emulator frames for this block, exactly tracking host time: emuFrac is
+  // the fractional frame position at the block start. Small blocks simply
+  // render 0 or 1 frames; the FIFO keeps the output going.
+  const int renderBufferFrames =
+      (int)floor(emuFrac + numSamples * srcPerDest);
+  if (renderBufferFrames > (int)emu_sample_buffer_size) {
+    skipBlock();
+    return;
   }
 
-  // MIDI events are handed to the emulator at their own position in the
-  // block (converted to emulator samples), not all at the first sample.
+  // MIDI events go to the emulator frame matching their exact host sample
+  // position: event at host sample p belongs before emulator frame
+  // ceil(emuFrac + p * srcPerDest).
   auto midiIt = midiMessages.cbegin();
   const auto midiEnd = midiMessages.cend();
-  const double srcPerDest = (double)sourceSampleRate / destSampleRate;
+  auto eventFrame = [&](int samplePosition) {
+    return (int)ceil(emuFrac + samplePosition * srcPerDest - 1e-9);
+  };
 
   bool mode32khz = sourceSampleRate == 32000;
 
@@ -487,7 +548,7 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
   mcuLock.enter();
   for (int i = 0; i < renderBufferFrames; i++) {
-    while (midiIt != midiEnd && (*midiIt).samplePosition * srcPerDest <= i) {
+    while (midiIt != midiEnd && eventFrame((*midiIt).samplePosition) <= i) {
       sendToMcu(*midiIt);
       ++midiIt;
       hasMidi = true;
@@ -523,30 +584,41 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   }
   mcuLock.exit();
 
-  double ratio = destSampleRate / sourceSampleRate;
-  if (savedDestSampleRate != destSampleRate ||
-      savedSourceSampleRate != sourceSampleRate) {
-    savedDestSampleRate = destSampleRate;
-    savedSourceSampleRate = sourceSampleRate;
-    if (resampleL)
-      resample_close(resampleL);
-    if (resampleR)
-      resample_close(resampleR);
-    resampleL = resample_open(1, ratio, ratio);
-    resampleR = resample_open(1, ratio, ratio);
+  emuFrac = emuFrac + numSamples * srcPerDest - renderBufferFrames;
+
+  // Resample every emulator frame (the resampler may stop early when its
+  // output scratch is full, so keep feeding it the rest) into the FIFO.
+  const double ratio = destSampleRate / sourceSampleRate;
+  int consumed = 0;
+  for (int guard = 0; guard < 64; guard++) {
+    int usedL = 0, usedR = 0;
+    int gotL = resample_process(resampleL, ratio, emu_sample_bufferL + consumed,
+                                renderBufferFrames - consumed, 0, &usedL,
+                                rsOutL.data(), (int)rsOutL.size());
+    int gotR = resample_process(resampleR, ratio, emu_sample_bufferR + consumed,
+                                renderBufferFrames - consumed, 0, &usedR,
+                                rsOutR.data(), (int)rsOutR.size());
+    if (gotL < 0 || gotR < 0)
+      break;
+    fifoPush(rsOutL.data(), rsOutR.data(), std::min(gotL, gotR));
+    consumed += usedL;
+    if (consumed >= renderBufferFrames && gotL < (int)rsOutL.size())
+      break;
   }
 
-  int inUsed = 0;
-  int out = 0;
-  out = resample_process(resampleL, ratio, emu_sample_bufferL,
-                         renderBufferFrames, false, &inUsed,
-                         emu_resampled_sample_bufferL, buffer.getNumSamples());
-  resample_process(resampleR, ratio, emu_sample_bufferR, renderBufferFrames,
-                   false, &inUsed, emu_resampled_sample_bufferR,
-                   buffer.getNumSamples());
-  samplesError += currentError;
-  if (inUsed == 0)
-    samplesError = 0;
+  // This block's output: the oldest samples in the FIFO.
+  for (int i = 0; i < numSamples; i++) {
+    if (fifoCount > 0) {
+      emu_resampled_sample_bufferL[i] = fifoL[fifoRead];
+      emu_resampled_sample_bufferR[i] = fifoR[fifoRead];
+      fifoRead = (fifoRead + 1) % fifoL.size();
+      fifoCount--;
+    } else {
+      emu_resampled_sample_bufferL[i] = 0;
+      emu_resampled_sample_bufferR[i] = 0;
+      fifoUnderflows++;
+    }
+  }
 
   float *channelDataL = buffer.getWritePointer(0);
   float *channelDataR = buffer.getWritePointer(1);

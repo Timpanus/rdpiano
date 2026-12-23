@@ -12,6 +12,8 @@
 //   --set "Name=v" set a plugin parameter (by its name) to normalised value v
 //   --lift-pedal lift the sustain pedal 1.5 s after the last event (for
 //               recordings that end with the pedal still down)
+//   plugin_host --compare a b   loudness and similarity of two audio files
+//               (HOST_CONTOUR=1 lists 100 ms windows that differ by > 6 dB)
 //
 // Exit code 3 = sound still present after the tail (hung note).
 // HOST_VERBOSE=1 prints every MIDI event fed to the plugin; HOST_RAWTAIL=1
@@ -61,6 +63,58 @@ int main(int argc, char **argv) {
 
   juce::ScopedJuceInitialiser_GUI juceInit;
 
+  // plugin_host --compare a b : RMS of each file and the similarity of the
+  // two (correlation at the best alignment, over 20 s from the 30 s mark)
+  if (juce::String(argv[1]) == "--compare" && argc >= 4) {
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    juce::AudioBuffer<float> b[2];
+    for (int k = 0; k < 2; k++) {
+      std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(
+          juce::File::getCurrentWorkingDirectory().getChildFile(argv[2 + k])));
+      if (!r) { printf("cannot read %s\n", argv[2 + k]); return 2; }
+      b[k].setSize(1, (int)r->lengthInSamples);
+      r->read(&b[k], 0, (int)r->lengthInSamples, 0, true, false);
+    }
+    for (int k = 0; k < 2; k++)
+      printf("file %d: RMS %.2f dBFS\n", k + 1,
+             juce::Decibels::gainToDecibels(b[k].getRMSLevel(0, 0, b[k].getNumSamples())));
+    int start = 30 * 44100, len = 20 * 44100, bestLag = 0;
+    double best = -1;
+    const float *x = b[0].getReadPointer(0), *y = b[1].getReadPointer(0);
+    for (int lag = -600; lag <= 600; lag++) {
+      double sxy = 0, sxx = 0, syy = 0;
+      for (int i = start; i < start + len; i++) {
+        double xv = x[i], yv = y[i + lag];
+        sxy += xv * yv; sxx += xv * xv; syy += yv * yv;
+      }
+      double c = sxy / std::sqrt(sxx * syy + 1e-30);
+      if (c > best) { best = c; bestLag = lag; }
+    }
+    printf("correlation %.4f at lag %d samples\n", best, bestLag);
+    // loudness contour: RMS in 100 ms windows, correlated between the files
+    int w = 4410, nw = std::min(b[0].getNumSamples(), b[1].getNumSamples()) / w;
+    std::vector<double> e[2];
+    for (int k = 0; k < 2; k++)
+      for (int j = 0; j < nw; j++)
+        e[k].push_back(juce::Decibels::gainToDecibels(
+            b[k].getRMSLevel(0, j * w, w), -80.0f));
+    double m0 = 0, m1 = 0;
+    for (int j = 0; j < nw; j++) { m0 += e[0][j]; m1 += e[1][j]; }
+    m0 /= nw; m1 /= nw;
+    double sxy = 0, sxx = 0, syy = 0, maxd = 0;
+    for (int j = 0; j < nw; j++) {
+      double a0 = e[0][j] - m0, a1 = e[1][j] - m1;
+      sxy += a0 * a1; sxx += a0 * a0; syy += a1 * a1;
+      if (e[0][j] > -50 && std::fabs((e[1][j] - m1) - (e[0][j] - m0)) > 6 && getenv("HOST_CONTOUR"))
+        printf("  t=%6.1f s  old %6.1f dB  new %6.1f dB\n", j * 0.1, e[0][j] - m0, e[1][j] - m1);
+      if (e[0][j] > -50) maxd = std::max(maxd, std::fabs((e[1][j] - m1) - (e[0][j] - m0)));
+    }
+    printf("contour correlation %.4f, largest 100 ms difference %.1f dB\n",
+           sxy / std::sqrt(sxx * syy), maxd);
+    return 0;
+  }
+
   juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile(argv[1]);
   juce::FileInputStream in(f);
   juce::MidiFile mf;
@@ -79,6 +133,8 @@ int main(int argc, char **argv) {
   p->setPlayConfigDetails(2, 2, rate, block);
   p->prepareToPlay(rate, block);
   if (program) p->setCurrentProgram(program);
+  printf("reported latency: %d samples (%.3f ms)\n", p->getLatencySamples(),
+         p->getLatencySamples() * 1000.0 / rate);
   for (auto &kv : sets) {
     bool found = false;
     for (auto *prm : p->getParameters())
@@ -156,6 +212,11 @@ int main(int argc, char **argv) {
   printf("\n");
   double finalRms = rms100.empty() ? 0 : rms100.back();
   double db = finalRms > 0 ? 20 * std::log10(finalRms) : -999.0;
+  {
+    auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+    if (rp->fifoUnderflows)
+      printf("WARNING: output FIFO ran dry %lu times\n", rp->fifoUnderflows);
+  }
   if (getenv("HOST_RAWTAIL")) {
     // diagnostic: raw emulator output right after the render (no EQ/chorus/
     // resampler), 0.5 s at the emulator rate
