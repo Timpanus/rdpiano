@@ -19,7 +19,9 @@ void audio_callback(void * /*userdata*/, Uint8 *stream, int len) {
   len /= 4;
 
   for (size_t i = 0; i < len; i++) {
-    s16 sample = mcu->generate_next_sample();
+    // clamp instead of wrapping around on loud passages
+    s32 v = mcu->generate_next_sample();
+    s16 sample = (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
     ((int16_t *)stream)[i * 2] = sample;
     ((int16_t *)stream)[i * 2 + 1] = sample;
   }
@@ -129,9 +131,12 @@ void MIDI_Quit() { Pm_Terminate(); }
 void MIDI_Update() {
   PmEvent event;
   while (Pm_Read(midiInStream, &event, 1)) {
+    // the audio callback consumes the MCU command queue on another thread
+    SDL_LockAudioDevice(sdl_audio);
     mcu->sendMidiCmd(Pm_MessageStatus(event.message),
                      Pm_MessageData1(event.message),
                      Pm_MessageData2(event.message));
+    SDL_UnlockAudioDevice(sdl_audio);
     printf("MIDI: %02X %02X %02X\n", Pm_MessageStatus(event.message),
            Pm_MessageData1(event.message), Pm_MessageData2(event.message));
   }
@@ -195,6 +200,7 @@ int main() {
         break;
       }
     }
+    SDL_Delay(1);  // poll MIDI ~1 kHz instead of spinning a core at 100 %
   }
 
   MCU_CloseAudio();

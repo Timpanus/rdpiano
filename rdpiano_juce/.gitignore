@@ -4,3 +4,4 @@ Builds
 JuceLibraryCode
 *.bin
 *.zip
+vst2_local

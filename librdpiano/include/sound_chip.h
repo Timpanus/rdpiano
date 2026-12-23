@@ -35,14 +35,14 @@ private:
     uint32_t sub_phase = 0;
     uint32_t env_value = 0;
 
-    uint16_t pitch_lut_i;
-    uint8_t wave_addr_loop;
-    uint8_t wave_addr_high;
-    uint8_t env_dest;
-    uint8_t env_speed;
-    bool flags_0;
-    bool flags_1;
-    uint8_t env_offset;
+    uint16_t pitch_lut_i = 0;
+    uint8_t wave_addr_loop = 0;
+    uint8_t wave_addr_high = 0;
+    uint8_t env_dest = 0;
+    uint8_t env_speed = 0;
+    bool flags_0 = false;
+    bool flags_1 = false;
+    uint8_t env_offset = 0;
   };
 
   SA_Part m_parts[NUM_VOICES][PARTS_PER_VOICE_MEM];    // channel memory

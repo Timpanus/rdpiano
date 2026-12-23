@@ -208,7 +208,12 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
 }
 
 RdPiano_juceAudioProcessor::~RdPiano_juceAudioProcessor() {
-  // memset(mcu, 0, sizeof(Mcu));
+  releaseResources();
+  if (resampleL)
+    resample_close(resampleL);
+  if (resampleR)
+    resample_close(resampleR);
+  resampleL = resampleR = 0;
   delete mcu;
   mcu = 0;
   delete spaceD;
@@ -334,12 +339,22 @@ void RdPiano_juceAudioProcessor::mcuReset() {
 //==============================================================================
 void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
                                                int samplesPerBlock) {
-  double ratio = sampleRate / 32000;
-  emu_sample_buffer_size = ceil(samplesPerBlock * ratio);
+  // Free the buffers of a previous prepareToPlay (it can be called again
+  // without releaseResources in between).
+  releaseResources();
+
+  // Emulator frames needed per block: at most 32 kHz worth of the host block,
+  // plus the drift correction in processBlock (up to a quarter block more).
+  // This used to be samplesPerBlock * sampleRate / 32000 (inverted), which is
+  // too small below 32 kHz: every block was skipped and the plugin was silent.
+  double ratio = 32000.0 / sampleRate;
+  emu_sample_buffer_size =
+      (size_t)ceil(samplesPerBlock * ratio) + samplesPerBlock / 4 + 2;
   emu_sample_bufferL = new float[emu_sample_buffer_size];
   emu_sample_bufferR = new float[emu_sample_buffer_size];
   emu_resampled_sample_bufferL = new float[samplesPerBlock];
   emu_resampled_sample_bufferR = new float[samplesPerBlock];
+  maxBlockSize = samplesPerBlock;
 
   mcuReset();
 
@@ -352,6 +367,14 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
   spec.numChannels = getTotalNumOutputChannels();
 
   midEQ.prepare(spec);
+
+  // mid EQ (tuned by ear listening to the MKS-20); computed here rather than
+  // in every processBlock call, which allocated on the audio thread.
+  const float midFreq = 350.0f; // Hz
+  const float q = 0.2f;
+  const float gainDB = 8;
+  *midEQ.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(
+      sampleRate, midFreq, q, juce::Decibels::decibelsToGain(gainDB));
 }
 
 void RdPiano_juceAudioProcessor::releaseResources() {
@@ -392,8 +415,10 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
     buffer.clear(i, 0, buffer.getNumSamples());
 
-  // int sourceSampleRate = mcu->current_sample_rate ? 32000 : 20000;
   double destSampleRate = getSampleRate();
+  // one consistent value for the whole block (patch switches happen on the
+  // message thread)
+  const int sourceSampleRate = this->sourceSampleRate.load();
 
   double renderBufferFramesFloat =
       (double)buffer.getNumSamples() / destSampleRate * sourceSampleRate;
@@ -409,15 +434,30 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     currentError += limit;
   }
 
-  if (renderBufferFrames < 2) {
-    printf("Not enough samples to render\n");
-    fflush(stdout);
-    return;
-  }
-  if (renderBufferFrames > 20000 ||
+  auto sendToMcu = [this](const juce::MidiMessageMetadata &metadata) {
+    const juce::uint8 *raw = metadata.data;
+    int size = metadata.numBytes;
+    mcu->sendMidiCmd(size > 0 ? raw[0] : 0, size > 1 ? raw[1] : 0,
+                     size > 2 ? raw[2] : 0);
+  };
+  // A block we cannot render must still deliver its MIDI: dropping it here
+  // would lose note-offs (stuck notes), e.g. with very small host blocks.
+  auto skipBlock = [&]() {
+    mcuLock.enter();
+    for (const auto metadata : midiMessages)
+      sendToMcu(metadata);
+    mcuLock.exit();
+    buffer.clear();
+  };
+
+  if (renderBufferFrames < 2 || !emu_sample_bufferL ||
+      buffer.getNumSamples() > maxBlockSize ||
       renderBufferFrames > emu_sample_buffer_size) {
-    printf("Too many samples to render\n");
-    fflush(stdout);
+    // the emulator did not advance: owe these frames to the following
+    // blocks (the drift correction above renders them later)
+    if (renderBufferFrames < 2)
+      samplesError -= renderBufferFramesFloat;
+    skipBlock();
     return;
   }
 
@@ -430,7 +470,11 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     emu_resampled_sample_bufferR[i] = 0;
   }
 
-  std::vector<int> processedEvents;
+  // MIDI events are handed to the emulator at their own position in the
+  // block (converted to emulator samples), not all at the first sample.
+  auto midiIt = midiMessages.cbegin();
+  const auto midiEnd = midiMessages.cend();
+  const double srcPerDest = (double)sourceSampleRate / destSampleRate;
 
   bool mode32khz = sourceSampleRate == 32000;
 
@@ -443,19 +487,10 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
   mcuLock.enter();
   for (int i = 0; i < renderBufferFrames; i++) {
-    int evI = 0;
-    for (const auto metadata : midiMessages) {
-      auto message = metadata.getMessage();
-      if (metadata.samplePosition >= i &&
-          std::find(processedEvents.begin(), processedEvents.end(), evI) ==
-              processedEvents.end()) {
-        mcu->sendMidiCmd(message.getRawData()[0], message.getRawData()[1],
-                         message.getRawData()[2]);
-        processedEvents.push_back(evI);
-
-        hasMidi = true;
-      }
-      evI++;
+    while (midiIt != midiEnd && (*midiIt).samplePosition * srcPerDest <= i) {
+      sendToMcu(*midiIt);
+      ++midiIt;
+      hasMidi = true;
     }
 
     int32_t sample = mcu->generate_next_sample(mode32khz);
@@ -507,10 +542,8 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
                    false, &inUsed, emu_resampled_sample_bufferR,
                    buffer.getNumSamples());
   samplesError += currentError;
-  if (inUsed == 0) {
+  if (inUsed == 0)
     samplesError = 0;
-    printf("click: %d\n", out);
-  }
 
   float *channelDataL = buffer.getWritePointer(0);
   float *channelDataR = buffer.getWritePointer(1);
@@ -533,33 +566,17 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     }
   }
 
-  // mid EQ (tuned by ear listening to the MKS-20)
-  const float midFreq = 350.0f; // Hz
-  const float q = 0.2f;
-  const float gainDB = 8;
-  const float gainLinear = juce::Decibels::decibelsToGain(gainDB);
-  *midEQ.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(
-      getSampleRate(), midFreq, q, gainLinear);
+  // mid EQ (coefficients set in prepareToPlay)
   juce::dsp::AudioBlock<float> block(buffer);
   juce::dsp::ProcessContextReplacing<float> context(block);
   midEQ.process(context);
 
   // flush midi
+  // events positioned after the last rendered emulator sample
   mcuLock.enter();
-  int evI = 0;
-  for (const auto metadata : midiMessages) {
-    auto message = metadata.getMessage();
-    if (std::find(processedEvents.begin(), processedEvents.end(), evI) ==
-        processedEvents.end()) {
-      mcu->sendMidiCmd(message.getRawData()[0], message.getRawData()[1],
-                       message.getRawData()[2]);
-      processedEvents.push_back(evI);
-
-      printf("leftover midi\n");
-
-      hasMidi = true;
-    }
-    evI++;
+  for (; midiIt != midiEnd; ++midiIt) {
+    sendToMcu(*midiIt);
+    hasMidi = true;
   }
   mcuLock.exit();
 

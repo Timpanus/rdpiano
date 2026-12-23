@@ -1,6 +1,7 @@
 #include "../include/sound_chip.h"
 
 #include <cmath>
+#include <vector>
 
 // LUT for the address speed
 static constexpr uint32_t env_table[] = {
@@ -222,7 +223,11 @@ s32 SoundChip::update()
             SA_Part &part = m_parts[voiceI][partI];
 
             // hack for performance
-            if (part.env_value == 0 && part.env_dest == 0)
+            // (only for parts that are also stopped: a part whose envelope
+            // just reached 0 must keep raising its end-of-envelope IRQ until
+            // the CPU services it, otherwise a lost IRQ leaves the firmware
+            // counting the voice as active forever)
+            if (part.env_value == 0 && part.env_dest == 0 && (part.env_speed & 0x7f) == 0)
             {
                 part.sub_phase = 0;
                 continue;
@@ -282,6 +287,10 @@ s32 SoundChip::update()
 
                 part.sub_phase = adder1_and;
                 waverom_addr = (part.wave_addr_high << 11) | ((part.sub_phase >> 9) & 0x7ff);
+                // The wave ROMs hold 0x20000 samples (17 address bits); keep
+                // out-of-range addresses inside the tables instead of reading
+                // past them (garbage voice data used to crash the host).
+                waverom_addr &= 0x1ffff;
 
                 ag3_sel_sample_type = BIT(waverom_addr, 16) || BIT(waverom_addr, 15) || BIT(waverom_addr, 14) ||
                                     !((BIT(waverom_addr, 13) && !BIT(waverom_addr, 11) && !BIT(waverom_addr, 12)) || !BIT(waverom_addr, 13));
@@ -352,9 +361,9 @@ s32 SoundChip::update()
 
 void SoundChip::load_samples(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7)
 {
-    u8 ic5[0x20000];
-    u8 ic6[0x20000];
-    u8 ic7[0x20000];
+    // 3 x 128 KB: on the heap, not the stack (host threads that call
+    // setCurrentProgram/setStateInformation may have small stacks)
+    std::vector<u8> ic5(0x20000), ic6(0x20000), ic7(0x20000);
     for (size_t srcpos = 0x00; srcpos < 0x20000; srcpos++) {
 		ic5[srcpos] = UNSCRAMBLE_DATA_WAVE(temp_ic5[UNSCRAMBLE_ADDR_WAVE(srcpos)]);
 	}

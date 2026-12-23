@@ -13,6 +13,7 @@
 #include "lsp/phaser.h"
 #include "resample/libresample.h"
 #include <JuceHeader.h>
+#include <atomic>
 
 //==============================================================================
 /**
@@ -87,7 +88,9 @@ public:
   void *resampleL = 0;
   void *resampleR = 0;
   int savedDestSampleRate = 0;
-  int sourceSampleRate = 0;
+  // written by setCurrentProgram/setStateInformation (message thread), read
+  // by processBlock (audio thread)
+  std::atomic<int> sourceSampleRate{0};
   int savedSourceSampleRate = 0;
   double samplesError = 0;
 
@@ -96,6 +99,7 @@ public:
   float *emu_resampled_sample_bufferL = 0;
   float *emu_resampled_sample_bufferR = 0;
   size_t emu_sample_buffer_size = 0;
+  int maxBlockSize = 0;
 
   unsigned long tremoloPhase = 0;
 
