@@ -45,8 +45,25 @@ recognised by the RTI that restores the stack pointer it was entered with.
 **C. MIDI lost by the plugin** (`PluginProcessor::processBlock`).
 Blocks too small to render (under ~5 samples at 48 kHz) or too large for the
 emulator buffer returned early and dropped every MIDI event in them,
-note-offs included. They now still deliver their MIDI. Events are also
+note-offs included. Small blocks now render normally (see Timing); a block
+larger than announced still delivers its MIDI. Events are also
 delivered at their position in the block instead of all at its first sample.
+
+**Timing: up to 12.6 ms of jitter, depending on the host block size.**
+`processBlock` rendered `ceil()` emulator frames per block and corrected the
+surplus only once it exceeded a quarter block, in one jump; until then the
+surplus waited in the resampler, so every note's delay rose and snapped back
+(peak-to-peak 0.4 ms at 32-sample blocks, 1.5 ms at 128, 6.3 ms at 512,
+12.6 ms at 1024). Unconsumed resampler input was also dropped.
+*Fix:* the emulator advances by exactly the host time (fractional frame
+position), each MIDI event goes to the emulator frame matching its host
+sample, the resampler is fed every frame until all input is consumed, and the
+output passes a FIFO primed with a fixed latency that the plugin reports to
+the host (71 samples at 48 kHz, about 1.5 ms). Measured afterwards: constant
+latency at every block size (32-2048, random sizes, 1-8-sample blocks,
+22.05-96 kHz, 20 and 32 kHz patches), jitter 1-4 output samples. Tiny blocks
+now render normally. The emulator's own response (0.15 ms to start a note,
+about 0.4 ms per extra note of a chord) is the firmware's and is unchanged.
 
 **D. All Notes Off / All Sound Off were ignored** (CC123 / CC120, sent by
 DAWs on stop and by panic buttons): held notes kept sounding. Handled now,

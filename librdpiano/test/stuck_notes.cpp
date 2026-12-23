@@ -29,6 +29,8 @@
 //                   emulator now does this itself)
 //   --cycles        cycle-accurate CPU timing (Mcu::cycle_accurate)
 //   --dump-raw F    write the emulator output (int32 samples) to F
+//   --timing-log F  log MIDI note-on delivery, command interrupts and the
+//                   firmware's first attack write, with times
 // Each run also reports audible voice steals, and how many of them happened
 // while another voice of the patch was silent (needless cut-offs).
 //   --settle S      seconds to wait after the final release (default 3)
@@ -251,7 +253,11 @@ struct Sim {
     if (e.st == EV_HOST_RESET) pluginReset();
     else if (e.st == EV_HOST_PROGRAM) setProgram(e.d1);
     else if (e.st == EV_HOST_TUNE) setMasterTune((int16_t)((e.d1 - 64) * 512));
-    else mcu->sendMidiCmd(e.st, e.d1, e.d2);
+    else {
+      if (timingLog && (e.st >> 4) == 9 && e.d2)
+        fprintf(timingLog, "noteon %.7f\n", simT);
+      mcu->sendMidiCmd(e.st, e.d1, e.d2);
+    }
   }
 
   // --trace-voice V: instruction-level trace of one voice (envelope register
@@ -316,6 +322,7 @@ struct Sim {
   // previous command handler is still running (hdlr_TMR_IC at $E121, which
   // always leaves through the RTI at $E156).
   FILE *rawDump = nullptr;  // --dump-raw F: emulator output as int32 samples
+  FILE *timingLog = nullptr;  // --timing-log F: MIDI delivery / firmware events
   int cmdDepth = 0;
   int64_t peakAbs = 0;
   uint64_t over24 = 0, overInt32 = 0;
@@ -364,6 +371,10 @@ struct Sim {
       u16 pc = (u16)mcu->m_pc.d;
       mcu->execute_run();
       u16 ppc = (u16)mcu->m_ppc.d;  // instruction just executed
+      if (timingLog && ppc == 0xE957)  // first attack envelope write of a note-on
+        fprintf(timingLog, "attack %.7f\n", simT);
+      if (ppc == 0xE121 && timingLog)  // command interrupt taken
+        fprintf(timingLog, "cmdirq %.7f\n", simT);
       if (ppc == 0xECAB) {
         // voice-steal routine entered: was another voice completely idle?
         // count it only when the chosen voice is audible and another voice
@@ -1101,7 +1112,7 @@ static void writeMidiFile(const char *path, const std::vector<Ev> &evs) {
 struct Opts {
   std::string saveMid;
   bool pluginFixed = false;
-  std::string dumpRaw;
+  std::string dumpRaw, timingLog;
   bool dedupePedal = false;
   double scopeFrom = -1, scopeTo = -1;
   int patch = 0;
@@ -1126,6 +1137,7 @@ static Result runCase(const Roms &roms, const Opts &o,
   s.exact = o.exact;
   s.pluginFixed = o.pluginFixed;
   if (!o.dumpRaw.empty()) s.rawDump = fopen(o.dumpRaw.c_str(), "wb");
+  if (!o.timingLog.empty()) s.timingLog = fopen(o.timingLog.c_str(), "w");
   s.dedupePedal = o.dedupePedal;
   s.hostBlock = o.block;
   s.hostRate = o.rate;
@@ -1148,6 +1160,7 @@ static Result runCase(const Roms &roms, const Opts &o,
     s.run({}, o.settle);
   }
   if (s.rawDump) { fclose(s.rawDump); s.rawDump = nullptr; }
+  if (s.timingLog) { fclose(s.timingLog); s.timingLog = nullptr; }
   Result r = evaluate(s);
   r.nestedCmds = s.nestedCmds;
   r.peakAbs = s.peakAbs;
@@ -1249,6 +1262,7 @@ int main(int argc, char **argv) {
     else if (a == "--exact") o.exact = true;
     else if (a == "--plugin") o.pluginFixed = true;
     else if (a == "--dump-raw") o.dumpRaw = next();
+    else if (a == "--timing-log") o.timingLog = next();
     else if (a == "--dedupe-pedal") o.dedupePedal = true;
     else if (a == "--scope") { o.scopeFrom = atof(next()); o.scopeTo = atof(next()); }
     else if (a == "--settle") o.settle = atof(next());
