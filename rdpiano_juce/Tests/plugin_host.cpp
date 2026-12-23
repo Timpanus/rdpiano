@@ -7,9 +7,24 @@
 //               [--varblock] [--tiny] [--seed N]
 //   --varblock  every processBlock call gets a random size 1..block
 //   --tiny      every call gets 1..8 samples (sample-accurate automation)
+//   --out F     also write the rendered audio to F (.flac or .wav, 24-bit)
+//   --normalize scale the written file to a -1 dBFS peak
+//   --set "Name=v" set a plugin parameter (by its name) to normalised value v
+//   --lift-pedal lift the sustain pedal 1.5 s after the last event (for
+//               recordings that end with the pedal still down)
 //
 // Exit code 3 = sound still present after the tail (hung note).
+// HOST_VERBOSE=1 prints every MIDI event fed to the plugin; HOST_RAWTAIL=1
+// prints the emulator's raw output level and voice table after the tail.
 
+// Diagnostic access to the emulator's internals (voice state); the class
+// layout is unchanged, only this file sees the members as public.
+#define _ALLOW_KEYWORD_MACROS
+#include <queue>
+#include <cstdio>
+#define private public
+#include "../../librdpiano/include/mcu.h"
+#undef private
 #include "../Source/PluginProcessor.h"
 #include <cmath>
 #include <cstdio>
@@ -23,18 +38,24 @@ int main(int argc, char **argv) {
   }
   int block = 128, program = 0;
   double rate = 48000, tail = 3.0;
-  bool varblock = false, tiny = false;
+  bool varblock = false, tiny = false, normalize = false, liftPedal = false;
+  juce::String outPath;
+  juce::StringArray sets;
   unsigned seed = 1;
   for (int i = 2; i < argc; i++) {
     juce::String a(argv[i]);
     if (a == "--varblock") { varblock = true; continue; }
     if (a == "--tiny") { tiny = true; continue; }
+    if (a == "--normalize") { normalize = true; continue; }
+    if (a == "--lift-pedal") { liftPedal = true; continue; }
     if (i + 1 >= argc) break;
     if (a == "--block") block = atoi(argv[++i]);
     else if (a == "--rate") rate = atof(argv[++i]);
     else if (a == "--tail") tail = atof(argv[++i]);
     else if (a == "--program") program = atoi(argv[++i]);
     else if (a == "--seed") seed = (unsigned)atoi(argv[++i]);
+    else if (a == "--out") outPath = argv[++i];
+    else if (a == "--set") sets.add(argv[++i]);
   }
   juce::Random rng((juce::int64)seed);
 
@@ -58,6 +79,15 @@ int main(int argc, char **argv) {
   p->setPlayConfigDetails(2, 2, rate, block);
   p->prepareToPlay(rate, block);
   if (program) p->setCurrentProgram(program);
+  for (auto &kv : sets) {
+    bool found = false;
+    for (auto *prm : p->getParameters())
+      if (prm->getName(64) == kv.upToFirstOccurrenceOf("=", false, false)) {
+        prm->setValueNotifyingHost(kv.fromFirstOccurrenceOf("=", false, false).getFloatValue());
+        found = true;
+      }
+    if (!found) printf("no parameter %s\n", kv.toRawUTF8());
+  }
 
   juce::AudioBuffer<float> buf(2, block);
   juce::MidiBuffer midi;
@@ -65,6 +95,11 @@ int main(int argc, char **argv) {
   for (int i = 0; i < seq.getNumEvents(); i++)
     if (!seq.getEventPointer(i)->message.isMetaEvent())
       lastT = std::max(lastT, seq.getEventPointer(i)->message.getTimeStamp());
+  if (liftPedal) {
+    lastT += 1.5;
+    seq.addEvent(juce::MidiMessage::controllerEvent(1, 64, 0).withTimeStamp(lastT));
+    seq.sort();
+  }
   int64_t total = (int64_t)((lastT + tail) * rate) + block;
   int idx = 0;
   int nEv = seq.getNumEvents();
@@ -73,6 +108,9 @@ int main(int argc, char **argv) {
   int64_t accN = 0, win = (int64_t)(rate * 0.1);
   int64_t lastSample = (int64_t)(lastT * rate);
   float peakAll = 0;
+  juce::AudioBuffer<float> rec;  // whole render, when writing a file
+  if (outPath.isNotEmpty()) rec.setSize(2, (int)total + block);
+  int64_t recLen = 0;
   printf("%d MIDI events, %.3f s; block %d%s @ %.0f Hz, program %d\n", nEv,
          lastT, block, tiny ? " (tiny 1..8)" : varblock ? " (random sizes)" : "",
          rate, program);
@@ -93,6 +131,10 @@ int main(int argc, char **argv) {
     }
     sub.clear();
     p->processBlock(sub, midi);
+    if (outPath.isNotEmpty()) {
+      for (int ch = 0; ch < 2; ch++) rec.copyFrom(ch, (int)pos, sub, ch, 0, (int)n);
+      recLen = pos + n;
+    }
     for (int i = 0; i < n; i++) {
       int64_t s = pos + i;
       float x = buf.getSample(0, i);
@@ -114,7 +156,55 @@ int main(int argc, char **argv) {
   printf("\n");
   double finalRms = rms100.empty() ? 0 : rms100.back();
   double db = finalRms > 0 ? 20 * std::log10(finalRms) : -999.0;
+  if (getenv("HOST_RAWTAIL")) {
+    // diagnostic: raw emulator output right after the render (no EQ/chorus/
+    // resampler), 0.5 s at the emulator rate
+    auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+    double a2 = 0;
+    int n2 = 10000;
+    for (int i = 0; i < n2; i++) {
+      double v = rp->mcu->generate_next_sample(rp->sourceSampleRate.load() == 32000);
+      a2 += v * v;
+    }
+    printf("raw emulator RMS after the tail: %.2f (sample units)\n", std::sqrt(a2 / n2));
+    auto *m = rp->mcu;
+    printf("  v  lvl dst spd  key flg50 cnt70\n");
+    for (int v = 0; v < 16; v++) {
+      int lv = 0, dst = 0, spd = 0;
+      for (int q = 0; q < 10; q++) {
+        auto &pt = m->sound_chip.m_parts[v][q];
+        if ((int)(pt.env_value >> 20) >= lv) {
+          lv = pt.env_value >> 20; dst = pt.env_dest; spd = pt.env_speed;
+        }
+      }
+      printf("  %2d %4d %3d  %02X  %3d   %02X    %02X\n", v, lv, dst, spd,
+             m->ram[0x30 + v], m->ram[0x50 + v], m->ram[0x70 + v]);
+    }
+  }
   p->releaseResources();
+  if (outPath.isNotEmpty()) {
+    float pk = rec.getMagnitude(0, (int)recLen);
+    float gain = (normalize && pk > 0) ? juce::Decibels::decibelsToGain(-1.0f) / pk : 1.0f;
+    rec.applyGain(0, (int)recLen, gain);
+    juce::File of = juce::File::getCurrentWorkingDirectory().getChildFile(outPath);
+    of.deleteFile();
+    std::unique_ptr<juce::AudioFormat> fmt;
+    if (of.hasFileExtension("flac")) fmt = std::make_unique<juce::FlacAudioFormat>();
+    else fmt = std::make_unique<juce::WavAudioFormat>();
+    std::unique_ptr<juce::OutputStream> os(of.createOutputStream().release());
+    std::unique_ptr<juce::AudioFormatWriter> w(
+        os ? fmt->createWriterFor(os.get(), rate, 2, 24, {}, 0) : nullptr);
+    if (!w) {
+      printf("cannot write %s\n", outPath.toRawUTF8());
+      return 2;
+    }
+    os.release();  // owned by the writer now
+    w->writeFromAudioSampleBuffer(rec, 0, (int)recLen);
+    w.reset();
+    printf("wrote %s: %.1f s, peak %.1f dBFS before %s\n", outPath.toRawUTF8(),
+           recLen / rate, pk > 0 ? 20 * std::log10(pk) : -999.0,
+           normalize ? "normalising to -1 dBFS" : "writing (no gain)");
+  }
   if (db > -60) {
     printf("RESULT: HUNG - output still at %.1f dBFS %.1f s after the last "
            "note-off\n", db, tail);

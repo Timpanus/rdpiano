@@ -124,4 +124,11 @@ and silent voices the firmware still counts as active. Build with
 processor (links the Release `rdpiano_juce.lib` from `build/build-win.sh`).
 Build it with `rdpiano_juce/Tests/build_plugin_host.bat`, then run
 `plugin_host <file.mid> [--block N] [--rate N] [--tail S] [--program N]
-[--varblock] [--tiny] [--seed N]`. Exit code 3 means a hung note.
+[--varblock] [--tiny] [--seed N] [--out F.flac|F.wav] [--normalize]
+[--set "Param Name=value"] [--lift-pedal]`. Exit code 3 means a hung note.
+`--out` renders the performance to a 24-bit file through the real plugin;
+`--lift-pedal` lifts the sustain pedal after the last note, for recordings
+that end with the pedal held (which otherwise rings on, correctly).
+
+The harness option `--plugin` replays with the fixed plugin's exact block
+timing, for comparing harness and plugin runs.
