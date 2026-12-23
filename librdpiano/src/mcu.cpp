@@ -280,9 +280,15 @@ void Mcu::reset()
   m_nmi_state = 0;
   m_nmi_pending = 0;
 
+  m_in_cmd = false;
+  m_cmd_sp = 0;
+  std::fill(std::begin(key_count), std::end(key_count), 0);
+  sustain_down = false;
+
   // We need to run the CPU for a bit before being able to send commands to it
   for (size_t i = 0; i < 1024 * 8; i++)
     execute_one();
+  m_icount = 0;
 }
 
 Mcu::~Mcu() {}
@@ -354,6 +360,13 @@ void Mcu::enter_interrupt(const char *message, u16 irq_vector)
   }
   else
   {
+    if (irq_vector == 0xfff6 && !m_in_cmd)
+    {
+      // Command (timer input capture) handler entered: remember where its
+      // RTI will bring the stack back to.
+      m_in_cmd = true;
+      m_cmd_sp = S;
+    }
     PUSHWORD(pPC);
     PUSHWORD(pX);
     PUSHBYTE(A);
@@ -405,7 +418,9 @@ void Mcu::execute_set_input(int irqline, int state)
 
 void Mcu::execute_run()
 {
-  if (!commands_queue.empty())
+  // Strobe the next command in only while CPU-B is not handling one; on the
+  // board CPU-A waits for CPU-B's handshake before sending the next byte.
+  if (!commands_queue.empty() && !m_in_cmd)
     execute_set_input(M6801_TIN_LINE, ASSERT_LINE);
 
   if (sound_chip.m_irq_triggered)
@@ -435,6 +450,14 @@ void Mcu::execute_one()
   // printf("PC: %04x, ireg: %02x\n", PCD, ireg);
   (this->*hd63701_insn[ireg])();
   increment_counter(cycles_63701[ireg]);
+
+  // RTI that returns from the command handler (not from an IRQ nested in it)
+  if (ireg == 0x3B && m_in_cmd && S == m_cmd_sp)
+  {
+    m_in_cmd = false;
+    // make sure the next pending command produces a fresh capture edge
+    execute_set_input(M6801_TIN_LINE, CLEAR_LINE);
+  }
 }
 
 u8 Mcu::tcsr_r()
@@ -573,44 +596,105 @@ void Mcu::write_byte(u16 addr, u8 data)
   }
 }
 
-s32 Mcu::generate_next_sample(bool sampleRate32)
+void Mcu::run_sample_period(bool sampleRate32)
 {
-  s32 sample = sound_chip.update();
-
-  // 20kHz sample rate, 2000kHz CPU clock
+  if (cycle_accurate) {
+    // 2 MHz CPU clock: 100 cycles per 20 kHz sample, 62.5 per 32 kHz sample
+    int budget = 100;
+    if (sampleRate32) {
+      budget = m_half_cycle ? 63 : 62;
+      m_half_cycle = !m_half_cycle;
+    }
+    m_icount += budget;
+    while (m_icount > 0)
+      execute_run();
+    return;
+  }
   for (size_t cycle = 0; cycle < (sampleRate32 ? 62 : 100); cycle++) {
     execute_run();
   }
+  m_icount = 0;  // not used in this mode; keep it from running away
+}
 
+s32 Mcu::generate_next_sample(bool sampleRate32)
+{
+  s32 sample = sound_chip.update();
+  run_sample_period(sampleRate32);
   return sample;
+}
+
+void Mcu::releaseAllKeys()
+{
+  for (u8 key = 0; key < 128; key++) {
+    if (key_count[key]) {
+      key_count[key] = 0;
+      commands_queue.push(0xB0);
+      commands_queue.push(key);
+      commands_queue.push(0x00);
+    }
+  }
 }
 
 void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
 {
   uint8_t command = data1 >> 4;
+  u8 key = data2 & 0x7f;
 
   // program change
   if (command == 0xC) {
-    commands_queue.push(0x30 | (data2 & 0xF));
+    // The params ROM image built by loadSounds() only holds the patch that
+    // was loaded (as firmware program 0); the other program slots are 0xFF
+    // filler and would make CPU-B program voices with garbage. Re-select the
+    // loaded patch. Switching patches is done by the host (loadSounds).
+    commands_queue.push(0x30);
   }
 
   // note off
   else if (command == 0x8 || (command == 0x9 && data3 == 0)) {
+    // Ignore note-offs for keys that are not down, and keep a re-struck key
+    // sounding until the note-off of its last note-on (overlapping notes of
+    // the same pitch, e.g. DAW legato repeats ordered on-before-off).
+    if (key_count[key] == 0)
+      return;
+    if (--key_count[key] > 0)
+      return;
     commands_queue.push(0xB0);
-    commands_queue.push(data2);
+    commands_queue.push(key);
     commands_queue.push(0x00);
   }
-  
+
   // note on
   else if (command == 0x9) {
+    // Key struck again while still down (overlapping notes from a DAW, or a
+    // note-on ordered before the previous note-off on the same tick): CPU-B
+    // would lose track of the first voice, which then never gets released.
+    // Release it first, like lifting and re-striking the key.
+    if (key_count[key]) {
+      commands_queue.push(0xB0);
+      commands_queue.push(key);
+      commands_queue.push(0x00);
+    }
+    if (key_count[key] < 127)
+      key_count[key]++;
     commands_queue.push(0xC0);
-    commands_queue.push(data2);
+    commands_queue.push(key);
     commands_queue.push(data3);
   }
-  
+
   // sustain
   else if (command == 0xB && data2 == 64) {
-     commands_queue.push(0x50 | (data3 >= 64 ? 0xF : 0x0));
+    sustain_down = data3 >= 64;
+    commands_queue.push(0x50 | (sustain_down ? 0xF : 0x0));
+  }
+
+  // all sound off / reset all controllers / all notes off
+  else if (command == 0xB && (data2 == 120 || data2 == 121 || data2 == 123)) {
+    if (data2 != 121)
+      releaseAllKeys();
+    if (data2 != 123 && sustain_down) {
+      sustain_down = false;
+      commands_queue.push(0x50);
+    }
   }
 }
 
