@@ -22,6 +22,8 @@
 //   --rate N        host sample rate (default 48000)
 //   --exact         deliver each MIDI event at its exact emulated sample
 //                   instead of at the start of its host block
+//   --plugin        mirror the fixed plugin's processBlock timing exactly
+//                   (frames per block, drift correction, event positions)
 //   --settle S      seconds to wait after the final release (default 3)
 //   --trace         print voice levels every 100 ms after the release
 //   --events        print the event list
@@ -161,6 +163,8 @@ struct Sim {
   int patch = 0;
   int16_t masterTune = 0;
   bool exact = false;
+  bool pluginFixed = false;  // --plugin: mirror the fixed processBlock timing
+  double samplesError = 0;
   int hostBlock = 512;
   int hostRate = 48000;
   uint64_t samples = 0;    // emulated samples produced
@@ -364,6 +368,49 @@ struct Sim {
           deliver(evs[ei++]);
         }
         step();
+      }
+      return;
+    }
+    if (pluginFixed) {
+      // Mirrors the fixed RdPiano_juceAudioProcessor::processBlock: frames
+      // per block with its drift correction, events at their block position
+      // scaled to emulator samples, unrenderable blocks still deliver MIDI.
+      int64_t hostPos = (int64_t)llround(t0 * hostRate);
+      auto hostSample = [&](const Ev &e) {
+        return (int64_t)llround(e.t * hostRate) + (int64_t)llround(t0 * hostRate);
+      };
+      while (simT - t0 < endT || ei < evs.size()) {
+        int64_t B = hostBlock;
+        double f = (double)B / hostRate * srcRate;
+        unsigned r = (unsigned)ceil(f);
+        double ce = r - f;
+        int64_t limit = B / 4;
+        if (samplesError > limit && r > limit) { r -= (unsigned)limit; ce -= limit; }
+        else if (-samplesError > limit) { r += (unsigned)limit; ce += limit; }
+        if (r < 2) {
+          while (ei < evs.size() && hostSample(evs[ei]) < hostPos + B) {
+            traceEv(evs[ei]);
+            deliver(evs[ei++]);
+          }
+          samplesError -= f;
+          hostPos += B;
+          continue;
+        }
+        double srcPerDest = (double)srcRate / hostRate;
+        for (unsigned i = 0; i < r; i++) {
+          while (ei < evs.size() && hostSample(evs[ei]) < hostPos + B &&
+                 std::max<int64_t>(0, hostSample(evs[ei]) - hostPos) * srcPerDest <= i) {
+            traceEv(evs[ei]);
+            deliver(evs[ei++]);
+          }
+          step();
+        }
+        while (ei < evs.size() && hostSample(evs[ei]) < hostPos + B) {
+          traceEv(evs[ei]);
+          deliver(evs[ei++]);
+        }
+        samplesError += ce;
+        hostPos += B;
       }
       return;
     }
@@ -987,6 +1034,7 @@ static void writeMidiFile(const char *path, const std::vector<Ev> &evs) {
 
 struct Opts {
   std::string saveMid;
+  bool pluginFixed = false;
   int patch = 0;
   int traceVoice = -1;
   double traceFrom = 0;
@@ -1007,6 +1055,7 @@ static Result runCase(const Roms &roms, const Opts &o,
                       double *rmsOut = nullptr) {
   Sim s(roms, o.patch);
   s.exact = o.exact;
+  s.pluginFixed = o.pluginFixed;
   s.hostBlock = o.block;
   s.hostRate = o.rate;
   s.traceVoice = verbose ? o.traceVoice : -1;
@@ -1110,6 +1159,7 @@ int main(int argc, char **argv) {
     else if (a == "--block") o.block = atoi(next());
     else if (a == "--rate") o.rate = atoi(next());
     else if (a == "--exact") o.exact = true;
+    else if (a == "--plugin") o.pluginFixed = true;
     else if (a == "--settle") o.settle = atof(next());
     else if (a == "--trace") o.trace = true;
     else if (a == "--events") o.events = true;
@@ -1145,7 +1195,8 @@ int main(int argc, char **argv) {
   Roms roms;
   printf("mode: %s, host block %d @ %d Hz, settle %.1f s, hung level >= %d, "
          "patch %d (%s)\n",
-         o.exact ? "exact-sample" : "plugin-block", o.block, o.rate, o.settle,
+         o.pluginFixed ? "fixed-plugin timing" : o.exact ? "exact-sample" : "plugin-block",
+         o.block, o.rate, o.settle,
          g_hungLevel, o.patch, kPatchName[o.patch]);
 
   if (cmd == "midi") {
