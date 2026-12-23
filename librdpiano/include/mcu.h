@@ -54,7 +54,13 @@ private:
   // CPU-B; CPU-B's firmware assumes a key is never struck again while down.
   // Number of note-ons not yet matched by a note-off, per key.
   u8 key_count[128] = {0};
+  // Sustain pedal: state from MIDI, and the state last sent to CPU-B (-1 =
+  // unknown). Only changes are sent: CPU-B's pedal handlers move voices
+  // between its allocation queues, and a burst of identical commands (from a
+  // continuous pedal) desynchronises them, so new notes then steal voices
+  // that are still sounding while other voices are free.
   bool sustain_down = false;
+  int sustain_sent = 0;
 
   // CPU-A/CPU-B handshake: a new command may only be strobed in when CPU-B
   // is not already running its command handler (hdlr_TMR_IC). CPU-B's

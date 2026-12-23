@@ -24,6 +24,12 @@
 //                   instead of at the start of its host block
 //   --plugin        mirror the fixed plugin's processBlock timing exactly
 //                   (frames per block, drift correction, event positions)
+//   --scope T0 T1   print every voice (key:level/flags) every 10 ms
+//   --dedupe-pedal  pass only sustain-pedal state changes (diagnostic; the
+//                   emulator now does this itself)
+//   --cycles        cycle-accurate CPU timing (Mcu::cycle_accurate)
+// Each run also reports audible voice steals, and how many of them happened
+// while another voice of the patch was silent (needless cut-offs).
 //   --settle S      seconds to wait after the final release (default 3)
 //   --trace         print voice levels every 100 ms after the release
 //   --events        print the event list
@@ -232,7 +238,15 @@ struct Sim {
     mcu->commands_queue.push(0x30);
   }
 
+  // --dedupe-pedal: pass only sustain-pedal state changes to the MCU
+  bool dedupePedal = false;
+  int lastPedal = -1;
   void deliver(const Ev &e) {
+    if (dedupePedal && (e.st >> 4) == 0xB && e.d1 == 64) {
+      int st = e.d2 >= 64;
+      if (st == lastPedal) return;
+      lastPedal = st;
+    }
     if (e.st == EV_HOST_RESET) pluginReset();
     else if (e.st == EV_HOST_PROGRAM) setProgram(e.d1);
     else if (e.st == EV_HOST_TUNE) setMasterTune((int16_t)((e.d1 - 64) * 512));
@@ -301,8 +315,25 @@ struct Sim {
   // previous command handler is still running (hdlr_TMR_IC at $E121, which
   // always leaves through the RTI at $E156).
   int cmdDepth = 0;
+  int steals = 0, needlessSteals = 0;
   uint64_t nestedCmds = 0;
   double firstNestT = -1;
+
+  // --scope T0 T1: print every voice's level, key and flags every 10 ms
+  double scopeFrom = -1, scopeTo = -1, nextScope = 0;
+  void scopeLine() {
+    if (simT < scopeFrom || simT > scopeTo || simT < nextScope) return;
+    nextScope = simT + 0.01;
+    printf("  %7.3f", simT);
+    for (int v = 0; v < 16; v++) {
+      int lv = 0;
+      for (int q = 0; q < 10; q++)
+        lv = std::max<int>(lv, (int)(mcu->sound_chip.m_parts[v][q].env_value >> 20));
+      if (lv) printf(" %3d:%3d/%02X", mcu->ram[0x30 + v], lv, mcu->ram[0x50 + v]);
+      else printf("     .     ");
+    }
+    printf("\n");
+  }
 
   void step() {
     // identical to Mcu::generate_next_sample(srcRate == 32000), instrumented
@@ -329,6 +360,24 @@ struct Sim {
       u16 pc = (u16)mcu->m_pc.d;
       mcu->execute_run();
       u16 ppc = (u16)mcu->m_ppc.d;  // instruction just executed
+      if (ppc == 0xECAB) {
+        // voice-steal routine entered: was another voice completely idle?
+        // count it only when the chosen voice is audible and another voice
+        // is silent (what a listener hears as a needless cut-off)
+        auto audible = [&](int v) {
+          for (int q = 0; q < 10; q++)
+            if (mcu->sound_chip.m_parts[v][q].env_value >> 20) return true;
+          return false;
+        };
+        int chosen = mcu->ram[0x91] & 15;
+        if (audible(chosen)) {
+          steals++;
+          // only the voices this patch uses (RAM $93: 10 or 16)
+          int nv = std::min<int>(16, mcu->ram[0x93] ? mcu->ram[0x93] : 16);
+          for (int v = 0; v < nv; v++)
+            if (v != chosen && !audible(v)) { needlessSteals++; break; }
+        }
+      }
       if (ppc == 0xE121) {
         if (cmdDepth > 0) {
           nestedCmds++;
@@ -346,6 +395,7 @@ struct Sim {
     if (!cycleMode) mcu->m_icount = 0;
     samples++;
     simT += 1.0 / srcRate;
+    if (scopeTo > 0) scopeLine();
     if (record) out.push_back((float)s);
   }
 
@@ -485,6 +535,7 @@ struct Result {
   std::vector<int> stuckFlagVoices;  // firmware still thinks key/pedal holds it
   uint64_t nestedCmds = 0;            // MIDI command handler re-entered
   int idleCountMismatch = 0;  // silent voices the firmware still counts active
+  int steals = 0, needlessSteals = 0;  // note-ons that took a sounding voice
   double firstNestT = -1;
   double rmsTail = 0;
   bool failed() const {
@@ -1035,6 +1086,8 @@ static void writeMidiFile(const char *path, const std::vector<Ev> &evs) {
 struct Opts {
   std::string saveMid;
   bool pluginFixed = false;
+  bool dedupePedal = false;
+  double scopeFrom = -1, scopeTo = -1;
   int patch = 0;
   int traceVoice = -1;
   double traceFrom = 0;
@@ -1056,10 +1109,13 @@ static Result runCase(const Roms &roms, const Opts &o,
   Sim s(roms, o.patch);
   s.exact = o.exact;
   s.pluginFixed = o.pluginFixed;
+  s.dedupePedal = o.dedupePedal;
   s.hostBlock = o.block;
   s.hostRate = o.rate;
   s.traceVoice = verbose ? o.traceVoice : -1;
   s.traceFrom = o.traceFrom;
+  s.scopeFrom = o.scopeFrom;
+  s.scopeTo = o.scopeTo;
   std::vector<Ev> evs = withFinalRelease(evsIn);
   s.run(evs, 0.0);
   if (verbose && o.trace) {
@@ -1076,6 +1132,8 @@ static Result runCase(const Roms &roms, const Opts &o,
   }
   Result r = evaluate(s);
   r.nestedCmds = s.nestedCmds;
+  r.steals = s.steals;
+  r.needlessSteals = s.needlessSteals;
   r.firstNestT = s.firstNestT;
   if (verbose) s.dumpVoices("voice state after settle:");
   r.rmsTail = tailRms(s, 0.25);
@@ -1084,6 +1142,8 @@ static Result runCase(const Roms &roms, const Opts &o,
 }
 
 static void printResult(const Result &r) {
+  printf("audible voice steals: %d, of which %d while another voice was silent\n",
+         r.steals, r.needlessSteals);
   if (r.nestedCmds)
     printf("note: %llu nested MIDI-command interrupt(s), first at t=%.4f\n",
            (unsigned long long)r.nestedCmds, r.firstNestT);
@@ -1160,6 +1220,8 @@ int main(int argc, char **argv) {
     else if (a == "--rate") o.rate = atoi(next());
     else if (a == "--exact") o.exact = true;
     else if (a == "--plugin") o.pluginFixed = true;
+    else if (a == "--dedupe-pedal") o.dedupePedal = true;
+    else if (a == "--scope") { o.scopeFrom = atof(next()); o.scopeTo = atof(next()); }
     else if (a == "--settle") o.settle = atof(next());
     else if (a == "--trace") o.trace = true;
     else if (a == "--events") o.events = true;

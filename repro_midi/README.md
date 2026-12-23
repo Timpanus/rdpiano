@@ -52,6 +52,19 @@ delivered at their position in the block instead of all at its first sample.
 DAWs on stop and by panic buttons): held notes kept sounding. Handled now,
 along with Reset All Controllers (CC121, releases the sustain pedal).
 
+**E. Notes cut off by needless voice stealing** (continuous sustain pedal).
+The plugin turned every CC64 message into a pedal command, so a continuous
+pedal (half-pedalling controllers, recorded performances) sent 5-10 identical
+commands per pedal change. CPU-B's pedal handlers move voices between its
+allocation queues; the repeated commands desynchronised them, and new notes
+then took voices that were still sounding (cutting them off) while other
+voices were free. Present in the original code too. In the MAESTRO test
+pieces this happened hundreds to over a thousand times per piece (Mozart
+K. 330: 813, Debussy: 1,719); with the fix 0-38.
+*Fix* (`Mcu::sendMidiCmd`, `Mcu::read_byte`): a pedal command is sent only
+when the pedal state changes. A program change makes CPU-B forget the pedal,
+so the pedal state is re-sent after one if the pedal is still down.
+
 ## Other bugs fixed on the way
 
 * MIDI program change sent the firmware a program number whose patch data
