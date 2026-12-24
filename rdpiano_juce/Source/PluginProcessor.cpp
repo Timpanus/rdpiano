@@ -121,6 +121,20 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
       // (const uint8_t *)BinaryData::mks20_cpub_1_0_bin,
       (const uint8_t *)BinaryData::RD200_B_bin, patchToRomSet[0]->ic18);
 
+  // Decode every sound set and build every patch's params image now, so a
+  // patch change on the audio thread only swaps pointers.
+  const RomSet *romSets[3] = {&mks20ARomSet, &mks20BRomSet, &mk80RomSet};
+  for (int i = 0; i < 3; i++) {
+    waveRoms[i].reset(new SoundChip::WaveRom());
+    SoundChip::decode_wave_rom(*waveRoms[i], romSets[i]->ic5, romSets[i]->ic6,
+                               romSets[i]->ic7);
+  }
+  for (int p = 0; p < getNumPrograms(); p++) {
+    paramsImages[p].resize(Mcu::PARAMS_IMAGE_SIZE);
+    Mcu::buildParamsImage(paramsImages[p].data(), patchToRomSet[p]->ic18,
+                          patchToOffset[p]);
+  }
+
   spaceD = new SpaceD();
   phaser = new Phaser();
 
@@ -202,6 +216,9 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
   // efxPhaserOnOff->addListener(this);
   efxPhaserRate->addListener(this);
   efxPhaserDepth->addListener(this);
+
+  chorusMix = *chorusEnabled ? 1.0f : 0.0f;
+  phaserMix = *efxEnabled ? 1.0f : 0.0f;
   // efxReverbOnOff->addListener(this);
   // efxReverbType->addListener(this);
   // efxReverbBalance->addListener(this);
@@ -252,18 +269,10 @@ void RdPiano_juceAudioProcessor::setCurrentProgram(int index) {
   if (index < 0 || index >= getNumPrograms())
     return;
 
-  mcuLock.enter();
-  // if (patchToRomSet[index] != patchToRomSet[currentPatch]) {
-  mcu->loadSounds(patchToRomSet[index]->ic5, patchToRomSet[index]->ic6,
-                  patchToRomSet[index]->ic7, patchToRomSet[index]->ic18,
-                  patchToOffset[index]);
-  // }
-
+  // Applied by processBlock (see applyRequestedChange)
   currentPatch = index;
-  mcu->commands_queue.push(0x31);
-  mcu->commands_queue.push(0x30);
-  mcuLock.exit();
-  sourceSampleRate = sampleRates[currentPatch];
+  requestedPatch = index;
+  changeSerial++;
 
   sendChangeMessage();
 }
@@ -280,47 +289,46 @@ void RdPiano_juceAudioProcessor::changeProgramName(
     int index, const juce::String &newName) {}
 
 void RdPiano_juceAudioProcessor::setMasterTune(int16_t tune) {
+  // Applied by processBlock (see applyRequestedChange)
   masterTune = tune;
-
-  mcuLock.enter();
-
-  u8 tuneMsb = masterTune < 0 ? 0x7f : 0x00;
-  u8 tuneLsb = (int8_t)(floor(abs(masterTune) / 32767.0 * 16.0) * 4) & 0xff;
-  if (tuneLsb > 0x3c)
-    tuneLsb = 0x3c;
-  if (masterTune < 0)
-    tuneLsb = 0x48 + tuneLsb;
-
-  // TODO: we need to do this horrible switcharoo since changing
-  // the tuning on patches different than 0 doesn't work...
-  mcu->commands_queue.push(0x30);
-  for (size_t cycle = 0; cycle < 100; cycle++) {
-    mcu->generate_next_sample();
-  }
-  mcu->commands_queue.push(0xE0);
-  mcu->commands_queue.push(tuneMsb);
-  mcu->commands_queue.push(tuneLsb);
-  for (size_t cycle = 0; cycle < 100; cycle++) {
-    mcu->generate_next_sample();
-  }
-  mcu->commands_queue.push(0x30);
-
-  mcuLock.exit();
+  requestedTune = tune;
+  changeSerial++;
 
   sendChangeMessage();
 }
 
+void RdPiano_juceAudioProcessor::tuneBytes(int tune, u8 &msb, u8 &lsb) {
+  msb = tune < 0 ? 0x7f : 0x00;
+  lsb = (int8_t)(floor(abs(tune) / 32767.0 * 16.0) * 4) & 0xff;
+  if (lsb > 0x3c)
+    lsb = 0x3c;
+  if (tune < 0)
+    lsb = 0x48 + lsb;
+}
+
+const SoundChip::WaveRom *RdPiano_juceAudioProcessor::patchWave(int patch) const {
+  const RomSet *set = patchToRomSet[patch];
+  return waveRoms[set == &mks20ARomSet ? 0 : set == &mks20BRomSet ? 1 : 2].get();
+}
+
+// Constructor and prepareToPlay (audio stopped): reset the emulator straight
+// into the requested patch and tuning.
 void RdPiano_juceAudioProcessor::mcuReset() {
   mcuLock.enter();
 
+  const unsigned serial = changeSerial.load();
+  activePatch = requestedPatch.load();
+  activeTune = requestedTune.load();
+  handledSerial = serial;
+  transition = Transition::Idle;
+  transitionGain = 1.0f;
+  mcu->useSounds(patchWave(activePatch), paramsImages[activePatch].data());
+  sourceSampleRate = sampleRates[activePatch];
+
   mcu->reset();
 
-  u8 tuneMsb = masterTune < 0 ? 0x7f : 0x00;
-  u8 tuneLsb = (int8_t)(floor(abs(masterTune) / 32767.0 * 16.0) * 4) & 0xff;
-  if (tuneLsb > 0x3c)
-    tuneLsb = 0x3c;
-  if (masterTune < 0)
-    tuneLsb = 0x48 + tuneLsb;
+  u8 tuneMsb, tuneLsb;
+  tuneBytes(activeTune, tuneMsb, tuneLsb);
 
   // MCU handshake
   mcu->commands_queue.push(0x30);
@@ -334,6 +342,93 @@ void RdPiano_juceAudioProcessor::mcuReset() {
   mcu->commands_queue.push(0x30);
 
   mcuLock.exit();
+}
+
+// Audio thread, at a block start, once the old sound has faded out: switch to
+// the requested patch and tuning. The firmware drops every voice on a program
+// select; the keys still down (and those held by the pedal) are struck again
+// once it has taken the commands in (nextTransitionGain).
+void RdPiano_juceAudioProcessor::applyRequestedChange(int &emuRate) {
+  handledSerial = changeSerial.load();
+  const int patch = requestedPatch.load();
+  const int tune = requestedTune.load();
+  transitionStepCount = 0;
+
+  if (patch != activePatch || tune != activeTune)
+    mcu->prepareReplay();  // before any program select drops the voices
+  if (patch != activePatch) {
+    mcu->useSounds(patchWave(patch), paramsImages[patch].data());
+    activePatch = patch;
+    emuRate = sampleRates[patch];
+    sourceSampleRate = emuRate;
+    transitionSteps[transitionStepCount++] = {0, {0x31, 0x30, 0}, 2};
+  }
+  if (tune != activeTune) {
+    // The firmware needs time between these (the old message-thread version
+    // ran 100 frames at the 20 kHz pace, 5 ms): without it CPU-B goes astray.
+    activeTune = tune;
+    u8 msb, lsb;
+    tuneBytes(tune, msb, lsb);
+    const int wait = emuRate / 200;  // 5 ms
+    transitionSteps[transitionStepCount++] = {0, {0x30, 0, 0}, 1};
+    transitionSteps[transitionStepCount++] = {wait, {0xE0, msb, lsb}, 3};
+    transitionSteps[transitionStepCount++] = {wait, {0x30, 0, 0}, 1};
+  }
+
+  if (transitionStepCount == 0) {  // changed back meanwhile: voices kept
+    transition = Transition::FadeIn;
+    return;
+  }
+
+  transitionStepIndex = 0;
+  transitionWait = transitionStepCount ? transitionSteps[0].waitBefore : 0;
+  transitionTimeout = emuRate / 4;  // give up waiting for CPU-B after 0.25 s
+  transition = Transition::Commands;
+}
+
+// Audio thread, once per emulator frame: advance a patch / tune change and
+// return the gain for this frame.
+float RdPiano_juceAudioProcessor::nextTransitionGain(int emuRate) {
+  switch (transition) {
+  case Transition::Idle:
+    return 1.0f;
+  case Transition::FadeOut:  // 10 ms
+    transitionGain -= 1.0f / (0.010f * emuRate);
+    if (transitionGain <= 0.0f) {
+      transitionGain = 0.0f;
+      transitionMutedFrames = 0;
+      transition = Transition::WaitApply;
+    }
+    return transitionGain;
+  case Transition::WaitApply:  // applied at the next block start
+    transitionMutedFrames++;
+    return 0.0f;
+  case Transition::Commands:
+    if (transitionStepIndex < transitionStepCount) {
+      if (transitionWait > 0) {
+        transitionWait--;
+      } else {
+        const CommandStep &st = transitionSteps[transitionStepIndex++];
+        for (int b = 0; b < st.count; b++)
+          mcu->commands_queue.push(st.bytes[b]);
+        if (transitionStepIndex < transitionStepCount)
+          transitionWait = transitionSteps[transitionStepIndex].waitBefore;
+      }
+    } else if (!mcu->commandsPending() || --transitionTimeout <= 0) {
+      mcu->replayKeys();
+      transitionGain = 0.0f;
+      transition = Transition::FadeIn;
+    }
+    return 0.0f;
+  case Transition::FadeIn:  // 15 ms
+    transitionGain += 1.0f / (0.015f * emuRate);
+    if (transitionGain >= 1.0f) {
+      transitionGain = 1.0f;
+      transition = Transition::Idle;
+    }
+    return transitionGain;
+  }
+  return 1.0f;
 }
 
 //==============================================================================
@@ -359,6 +454,10 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
 
   spaceD->reset();
   phaser->reset();
+  chorusMix = *chorusEnabled ? 1.0f : 0.0f;
+  phaserMix = *efxEnabled ? 1.0f : 0.0f;
+  volumeSmoothed.reset(sampleRate, 0.02);
+  volumeSmoothed.setCurrentAndTargetValue(*volume);
 
   juce::dsp::ProcessSpec spec;
   spec.sampleRate = sampleRate;
@@ -484,8 +583,30 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     buffer.clear(i, 0, buffer.getNumSamples());
 
   double destSampleRate = getSampleRate();
-  // one consistent value for the whole block (patch switches happen on the
-  // message thread)
+
+  // Patch / tune change requests: fade out, switch at a block start (the
+  // emulator rate may change with the patch), fade in.
+  if (handledSerial != changeSerial.load()) {
+    if (requestedPatch.load() == activePatch &&
+        requestedTune.load() == activeTune &&
+        transition != Transition::WaitApply &&
+        transition != Transition::Commands) {
+      handledSerial = changeSerial.load();  // nothing to change (any more)
+      if (transition == Transition::FadeOut)
+        transition = Transition::FadeIn;
+    } else if (transition == Transition::Idle ||
+             transition == Transition::FadeIn)
+      transition = Transition::FadeOut;
+  }
+  if (transition == Transition::WaitApply &&
+      transitionMutedFrames >= this->sourceSampleRate.load() / 200) {  // 5 ms
+    int rate = this->sourceSampleRate.load();
+    mcuLock.enter();
+    applyRequestedChange(rate);
+    mcuLock.exit();
+  }
+
+  // one consistent value for the whole block
   const int sourceSampleRate = this->sourceSampleRate.load();
 
   const int numSamples = buffer.getNumSamples();
@@ -539,6 +660,17 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
   bool mode32khz = sourceSampleRate == 32000;
 
+  // Chorus and phaser are crossfaded in and out over 10 ms. An effect that is
+  // fully off is not run, so its delay lines still hold the sound from when
+  // it was last on: clear them before fading it back in.
+  const bool chorusOn = *chorusEnabled;
+  const bool phaserOn = *efxEnabled;
+  if (chorusOn && chorusMix <= 0.0f)
+    spaceD->reset();
+  if (phaserOn && phaserMix <= 0.0f)
+    phaser->reset();
+  const float fxStep = 1.0f / (0.010f * sourceSampleRate);
+
   spaceD->rate =
       spaceDRateFromMs(1000.0f / chorusRateToMsPeriod[*chorusRate] / 4.0f);
   spaceD->depth = spaceDDepth(*chorusDepth / 15.0f);
@@ -554,33 +686,59 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
       hasMidi = true;
     }
 
+    const float gain = nextTransitionGain(sourceSampleRate);
     int32_t sample = mcu->generate_next_sample(mode32khz);
+    if (gain != 1.0f)
+      sample = (int32_t)lrintf(sample * gain);
 
     // The chorus and phaser model 24-bit fixed-point DSPs with a x4 stage
     // and saturation. Feed them 6 dB below the original << 5 / >> 6 staging
     // (same overall gain): loud chords used to clip inside the chorus.
-    spaceD->audioInL = sample << 4;
-    spaceD->audioInR = sample << 4;
-    if (*chorusEnabled) {
+    const int32_t chorusIn = sample << 4;
+    int32_t outL = chorusIn, outR = chorusIn;
+    if (chorusOn ? chorusMix < 1.0f : chorusMix > 0.0f)
+      chorusMix = chorusOn ? std::min(1.0f, chorusMix + fxStep)
+                           : std::max(0.0f, chorusMix - fxStep);
+    if (chorusMix > 0.0f) {
+      spaceD->audioInL = chorusIn;
+      spaceD->audioInR = chorusIn;
       spaceD->process();
-    } else {
-      spaceD->audioOutL = spaceD->audioInL;
-      spaceD->audioOutR = spaceD->audioInR;
+      outL = spaceD->audioOutL;
+      outR = spaceD->audioOutR;
+      if (chorusMix < 1.0f) {
+        outL = chorusIn + (int32_t)lrintf((float)(outL - chorusIn) * chorusMix);
+        outR = chorusIn + (int32_t)lrintf((float)(outR - chorusIn) * chorusMix);
+      }
     }
-    spaceD->audioOutL >>= 5;
-    spaceD->audioOutR >>= 5;
+    outL >>= 5;
+    outR >>= 5;
 
-    // if (*efxPhaserOnOff && *efxEnabled) {
-    if (*efxEnabled) {
-      phaser->audioInL = spaceD->audioOutL << 4;
-      phaser->audioInR = spaceD->audioOutR << 4;
+    if (phaserOn ? phaserMix < 1.0f : phaserMix > 0.0f)
+      phaserMix = phaserOn ? std::min(1.0f, phaserMix + fxStep)
+                           : std::max(0.0f, phaserMix - fxStep);
+    if (phaserMix > 0.0f) {
+      phaser->audioInL = outL << 4;
+      phaser->audioInR = outR << 4;
       phaser->process();
-      spaceD->audioOutL = phaser->audioOutL >> 5;
-      spaceD->audioOutR = phaser->audioOutR >> 5;
+      int32_t wetL = phaser->audioOutL >> 5;
+      int32_t wetR = phaser->audioOutR >> 5;
+      if (phaserMix < 1.0f) {
+        wetL = outL + (int32_t)lrintf((float)(wetL - outL) * phaserMix);
+        wetR = outR + (int32_t)lrintf((float)(wetR - outR) * phaserMix);
+      }
+      outL = wetL;
+      outR = wetR;
     }
 
-    emu_sample_bufferL[i] = spaceD->audioOutL / 65536.0f * *volume;
-    emu_sample_bufferR[i] = spaceD->audioOutR / 65536.0f * *volume;
+    // Waiting to switch patch: the output after the effects (chorus tail
+    // included) must be silent first, as a switch to another emulator rate
+    // restarts the resamplers and the output FIFO.
+    if (transition == Transition::WaitApply && (std::abs(outL) > 1 || std::abs(outR) > 1))
+      transitionMutedFrames = 0;
+
+    // volume is applied (smoothed) at the output
+    emu_sample_bufferL[i] = outL / 65536.0f;
+    emu_sample_bufferR[i] = outR / 65536.0f;
   }
   mcuLock.exit();
 
@@ -624,9 +782,11 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   float *channelDataR = buffer.getWritePointer(1);
 
   const float scaling = 0.5f;
+  volumeSmoothed.setTargetValue(*volume);  // smoothed over 20 ms
   for (int i = 0; i < buffer.getNumSamples(); i++) {
-    channelDataL[i] = emu_resampled_sample_bufferL[i] * scaling;
-    channelDataR[i] = emu_resampled_sample_bufferR[i] * scaling;
+    const float gain = volumeSmoothed.getNextValue() * scaling;
+    channelDataL[i] = emu_resampled_sample_bufferL[i] * gain;
+    channelDataR[i] = emu_resampled_sample_bufferR[i] * gain;
 
     tremoloPhase = (tremoloPhase + 1) & 0xffffffff;
     if (*tremoloEnabled) {
@@ -729,19 +889,11 @@ void RdPiano_juceAudioProcessor::setStateInformation(const void *data,
   if (*efxPhaserDepth > 1)
     *efxPhaserDepth = 0.8;
 
-  setMasterTune(masterTune);
-
-  mcuLock.enter();
-  mcu->loadSounds(
-      patchToRomSet[currentPatch]->ic5, patchToRomSet[currentPatch]->ic6,
-      patchToRomSet[currentPatch]->ic7, patchToRomSet[currentPatch]->ic18,
-      patchToOffset[currentPatch]);
-
-  mcu->commands_queue.push(0x31);
-  mcu->commands_queue.push(0x30);
-  mcuLock.exit();
-
-  sourceSampleRate = sampleRates[currentPatch];
+  // Applied by processBlock, or by prepareToPlay if audio is not running
+  requestedPatch = currentPatch;
+  requestedTune = masterTune;
+  changeSerial++;
+  sendChangeMessage();
 }
 
 //==============================================================================

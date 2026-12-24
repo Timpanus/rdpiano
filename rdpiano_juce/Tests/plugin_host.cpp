@@ -12,10 +12,16 @@
 //   --set "Name=v" set a plugin parameter (by its name) to normalised value v
 //   --lift-pedal lift the sustain pedal 1.5 s after the last event (for
 //               recordings that end with the pedal still down)
+//   --at T ACTION  at time T (seconds; applied at the next block start):
+//               program=N, tune=V (master tune, -32768..32767) or Name=v
+//               (a parameter, as --set). Repeatable.
+//
+// Also counts memory allocations made inside processBlock (should be 0).
 //   plugin_host --compare a b   loudness and similarity of two audio files
 //               (HOST_CONTOUR=1 lists 100 ms windows that differ by > 6 dB)
 //
-// Exit code 3 = sound still present after the tail (hung note).
+// Exit code 3 = sound still present after the tail (hung note; DC is not
+// counted, but a DC offset left at the end is reported).
 // HOST_VERBOSE=1 prints every MIDI event fed to the plugin; HOST_RAWTAIL=1
 // prints the emulator's raw output level and voice table after the tail.
 
@@ -28,10 +34,39 @@
 #include "../../librdpiano/include/mcu.h"
 #undef private
 #include "../Source/PluginProcessor.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 
 juce::AudioProcessor *JUCE_CALLTYPE createPluginFilter();
+
+// Allocation counter: every operator new in this program (plugin code
+// included, it is linked statically) while inProcessBlock is set.
+static bool inProcessBlock = false;
+static unsigned long blockAllocs = 0;
+void *operator new(size_t n) {
+  if (inProcessBlock) blockAllocs++;
+  if (void *q = std::malloc(n ? n : 1)) return q;
+  throw std::bad_alloc();
+}
+void *operator new[](size_t n) { return operator new(n); }
+void operator delete(void *q) noexcept { std::free(q); }
+void operator delete[](void *q) noexcept { std::free(q); }
+void operator delete(void *q, size_t) noexcept { std::free(q); }
+void operator delete[](void *q, size_t) noexcept { std::free(q); }
+
+static bool setParam(juce::AudioProcessor *p, const juce::String &kv) {
+  bool found = false;
+  for (auto *prm : p->getParameters())
+    if (prm->getName(64) == kv.upToFirstOccurrenceOf("=", false, false)) {
+      prm->setValueNotifyingHost(kv.fromFirstOccurrenceOf("=", false, false).getFloatValue());
+      found = true;
+    }
+  if (!found) printf("no parameter %s\n", kv.toRawUTF8());
+  return found;
+}
 
 int main(int argc, char **argv) {
   if (argc < 2) {
@@ -43,6 +78,7 @@ int main(int argc, char **argv) {
   bool varblock = false, tiny = false, normalize = false, liftPedal = false;
   juce::String outPath;
   juce::StringArray sets;
+  std::vector<std::pair<double, juce::String>> actions;  // --at
   unsigned seed = 1;
   for (int i = 2; i < argc; i++) {
     juce::String a(argv[i]);
@@ -58,6 +94,10 @@ int main(int argc, char **argv) {
     else if (a == "--seed") seed = (unsigned)atoi(argv[++i]);
     else if (a == "--out") outPath = argv[++i];
     else if (a == "--set") sets.add(argv[++i]);
+    else if (a == "--at" && i + 2 < argc) {
+      double t = atof(argv[++i]);
+      actions.push_back({t, juce::String(argv[++i])});
+    }
   }
   juce::Random rng((juce::int64)seed);
 
@@ -131,19 +171,14 @@ int main(int argc, char **argv) {
 
   std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());
   p->setPlayConfigDetails(2, 2, rate, block);
+  if (program) p->setCurrentProgram(program);  // applied by prepareToPlay
   p->prepareToPlay(rate, block);
-  if (program) p->setCurrentProgram(program);
   printf("reported latency: %d samples (%.3f ms)\n", p->getLatencySamples(),
          p->getLatencySamples() * 1000.0 / rate);
-  for (auto &kv : sets) {
-    bool found = false;
-    for (auto *prm : p->getParameters())
-      if (prm->getName(64) == kv.upToFirstOccurrenceOf("=", false, false)) {
-        prm->setValueNotifyingHost(kv.fromFirstOccurrenceOf("=", false, false).getFloatValue());
-        found = true;
-      }
-    if (!found) printf("no parameter %s\n", kv.toRawUTF8());
-  }
+  for (auto &kv : sets) setParam(p.get(), kv);
+  std::sort(actions.begin(), actions.end(),
+            [](auto &x, auto &y) { return x.first < y.first; });
+  size_t nextAction = 0;
 
   juce::AudioBuffer<float> buf(2, block);
   juce::MidiBuffer midi;
@@ -159,8 +194,10 @@ int main(int argc, char **argv) {
   int64_t total = (int64_t)((lastT + tail) * rate) + block;
   int idx = 0;
   int nEv = seq.getNumEvents();
-  std::vector<double> rms100;  // RMS per 100 ms after last event
-  double acc = 0;
+  // RMS per 100 ms after the last event, without DC (a hung note is not a
+  // DC offset; the phaser model leaves one, reported separately)
+  std::vector<double> rms100, dc100;
+  double acc = 0, accSum = 0;
   int64_t accN = 0, win = (int64_t)(rate * 0.1);
   int64_t lastSample = (int64_t)(lastT * rate);
   float peakAll = 0;
@@ -185,8 +222,23 @@ int main(int argc, char **argv) {
         midi.addEvent(e->message, (int)juce::jlimit<int64_t>(0, n - 1, s - pos));
       idx++;
     }
+    while (nextAction < actions.size() &&
+           (int64_t)std::llround(actions[nextAction].first * rate) < pos + n) {
+      const juce::String &act = actions[nextAction++].second;
+      auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+      if (act.startsWith("program="))
+        p->setCurrentProgram(act.fromFirstOccurrenceOf("=", false, false).getIntValue());
+      else if (act.startsWith("tune="))
+        rp->setMasterTune((int16_t)act.fromFirstOccurrenceOf("=", false, false).getIntValue());
+      else
+        setParam(p.get(), act);
+      if (getenv("HOST_VERBOSE"))
+        printf("  t=%.4f action %s\n", pos / rate, act.toRawUTF8());
+    }
     sub.clear();
+    inProcessBlock = true;
     p->processBlock(sub, midi);
+    inProcessBlock = false;
     if (outPath.isNotEmpty()) {
       for (int ch = 0; ch < 2; ch++) rec.copyFrom(ch, (int)pos, sub, ch, 0, (int)n);
       recLen = pos + n;
@@ -197,13 +249,17 @@ int main(int argc, char **argv) {
       peakAll = std::max(peakAll, std::abs(x));
       if (s < lastSample) continue;
       acc += (double)x * x;
+      accSum += x;
       if (++accN == win) {
-        rms100.push_back(std::sqrt(acc / accN));
-        acc = 0;
+        double mean = accSum / accN;
+        rms100.push_back(std::sqrt(std::max(0.0, acc / accN - mean * mean)));
+        dc100.push_back(std::abs(mean));
+        acc = accSum = 0;
         accN = 0;
       }
     }
   }
+  printf("allocations inside processBlock: %lu\n", blockAllocs);
   printf("peak output over the whole run: %.1f dBFS\n",
          peakAll > 0 ? 20 * std::log10(peakAll) : -999.0);
   printf("RMS per 100 ms after the last MIDI event (dBFS):\n ");
@@ -212,6 +268,9 @@ int main(int argc, char **argv) {
   printf("\n");
   double finalRms = rms100.empty() ? 0 : rms100.back();
   double db = finalRms > 0 ? 20 * std::log10(finalRms) : -999.0;
+  double finalDc = dc100.empty() ? 0 : dc100.back();
+  if (finalDc > 1e-6)  // -120 dBFS
+    printf("DC offset at the end: %.1f dBFS\n", 20 * std::log10(finalDc));
   {
     auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
     if (rp->fifoUnderflows)

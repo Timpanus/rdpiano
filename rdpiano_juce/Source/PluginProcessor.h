@@ -81,8 +81,15 @@ public:
   // juce::AudioParameterInt *efxReverbType;
   // juce::AudioParameterFloat *efxReverbBalance;
 
+  // Patch and master tune as last requested (shown by the editor). Requests
+  // can come from any thread; the audio thread applies them between a short
+  // fade-out and fade-in (see the transition below), so changing patch or
+  // tuning never decodes ROMs or runs the emulator outside processBlock.
   int currentPatch = 0;
   int masterTune = 0;
+  std::atomic<int> requestedPatch{0};
+  std::atomic<int> requestedTune{0};
+  std::atomic<unsigned> changeSerial{0};
 
   Mcu *mcu = 0;
 
@@ -116,6 +123,38 @@ public:
   int maxBlockSize = 0;
 
   unsigned long tremoloPhase = 0;
+
+  // Sound data of every patch, decoded once in the constructor.
+  std::unique_ptr<SoundChip::WaveRom> waveRoms[3];
+  std::vector<u8> paramsImages[16];
+  const SoundChip::WaveRom *patchWave(int patch) const;
+
+  // Audio-thread side of patch / tune changes.
+  int activePatch = 0;
+  int activeTune = 0;
+  unsigned handledSerial = 0;
+  enum class Transition { Idle, FadeOut, WaitApply, Commands, FadeIn };
+  Transition transition = Transition::Idle;
+  float transitionGain = 1.0f;
+  int transitionMutedFrames = 0;
+  int transitionWait = 0;     // emulator frames before the next command step
+  int transitionTimeout = 0;  // emulator frames left to wait for CPU-B
+  struct CommandStep {
+    int waitBefore;  // emulator frames to run before sending the bytes
+    u8 bytes[3];
+    int count;
+  };
+  CommandStep transitionSteps[4];
+  int transitionStepCount = 0;
+  int transitionStepIndex = 0;
+  void applyRequestedChange(int &emuRate);
+  float nextTransitionGain(int emuRate);
+  static void tuneBytes(int tune, u8 &msb, u8 &lsb);
+
+  // Chorus / phaser on-off crossfades: 0 = bypassed, 1 = effect only.
+  float chorusMix = 1.0f;
+  float phaserMix = 0.0f;
+  juce::SmoothedValue<float> volumeSmoothed;
 
   unsigned long midiMessageCount = 0;
 
