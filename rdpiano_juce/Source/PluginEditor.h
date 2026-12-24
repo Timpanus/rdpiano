@@ -30,12 +30,30 @@ public:
 
   void buttonClicked(juce::Button *) override;
   void sliderValueChanged(juce::Slider *) override;
+  void sliderDragStarted(juce::Slider *) override;
+  void sliderDragEnded(juce::Slider *) override;
   void changeListenerCallback(juce::ChangeBroadcaster *) override;
 
   void updateValues();
 
 private:
   RdPiano_juceAudioProcessor &audioProcessor;
+
+  // Automation: hosts record a control move between begin/endChangeGesture.
+  // The parameter the dial or volume slider is being dragged on, if any.
+  juce::AudioProcessorParameter *gestureParam = nullptr;
+  juce::AudioProcessorParameter *dialParameter() const;
+  // Set a parameter from the UI: inside the drag's gesture if there is one,
+  // otherwise as a gesture of its own (clicks, mouse wheel).
+  template <typename Param, typename Value>
+  void setFromUi(Param *param, Value value) {
+    const bool own = gestureParam != param;
+    if (own)
+      param->beginChangeGesture();
+    *param = value;
+    if (own)
+      param->endChangeGesture();
+  }
 
   class MksButton : public juce::Button {
   public:

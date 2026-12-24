@@ -12,6 +12,8 @@
 //   --set "Name=v" set a plugin parameter (by its name) to normalised value v
 //   --lift-pedal lift the sustain pedal 1.5 s after the last event (for
 //               recordings that end with the pedal still down)
+//   --ignore-program-change  drop the file's MIDI program changes (they
+//               select the plugin's patch), keeping --program
 //   --at T ACTION  at time T (seconds; applied at the next block start):
 //               program=N, tune=V (master tune, -32768..32767) or Name=v
 //               (a parameter, as --set). Repeatable.
@@ -35,6 +37,9 @@
 #include "../../librdpiano/include/mcu.h"
 #undef private
 #include "../Source/PluginProcessor.h"
+#define private public  // diagnostic access to the editor's controls
+#include "../Source/PluginEditor.h"
+#undef private
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -77,6 +82,7 @@ int main(int argc, char **argv) {
   int block = 128, program = 0;
   double rate = 48000, tail = 3.0;
   bool varblock = false, tiny = false, normalize = false, liftPedal = false;
+  bool ignoreProgramChange = false;
   juce::String outPath;
   juce::StringArray sets;
   std::vector<std::pair<double, juce::String>> actions;  // --at
@@ -87,6 +93,7 @@ int main(int argc, char **argv) {
     if (a == "--tiny") { tiny = true; continue; }
     if (a == "--normalize") { normalize = true; continue; }
     if (a == "--lift-pedal") { liftPedal = true; continue; }
+    if (a == "--ignore-program-change") { ignoreProgramChange = true; continue; }
     if (i + 1 >= argc) break;
     if (a == "--block") block = atoi(argv[++i]);
     else if (a == "--rate") rate = atof(argv[++i]);
@@ -177,6 +184,41 @@ int main(int argc, char **argv) {
   printf("reported latency: %d samples (%.3f ms)\n", p->getLatencySamples(),
          p->getLatencySamples() * 1000.0 / rate);
   for (auto &kv : sets) setParam(p.get(), kv);
+  if (getenv("HOST_GESTURES")) {
+    // Drive the editor's controls as a mouse would and count the automation
+    // gesture notifications a host receives (they must pair up).
+    struct Counter : juce::AudioProcessorListener {
+      int begins = 0, ends = 0, changes = 0;
+      void audioProcessorParameterChanged(juce::AudioProcessor *, int, float) override { changes++; }
+      void audioProcessorChanged(juce::AudioProcessor *, const ChangeDetails &) override {}
+      void audioProcessorParameterChangeGestureBegin(juce::AudioProcessor *, int) override { begins++; }
+      void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor *, int) override { ends++; }
+    } counter;
+    p->addListener(&counter);
+    auto *ed = static_cast<RdPiano_juceAudioProcessorEditor *>(p->createEditor());
+    auto report = [&](const char *what) {
+      printf("  %-44s gestures begun %d, ended %d, value changes %d\n", what,
+             counter.begins, counter.ends, counter.changes);
+      counter.begins = counter.ends = counter.changes = 0;
+    };
+    ed->buttonClicked(&ed->buttonChorusOnOff);
+    report("chorus button click:");
+    ed->sliderDragStarted(&ed->volumeSlider);
+    for (double v : {0.9, 0.7, 0.5}) { ed->volumeSlider.setValue(v, juce::dontSendNotification); ed->sliderValueChanged(&ed->volumeSlider); }
+    ed->sliderDragEnded(&ed->volumeSlider);
+    report("volume drag (3 steps):");
+    ed->volumeSlider.setValue(0.8, juce::dontSendNotification);
+    ed->sliderValueChanged(&ed->volumeSlider);
+    report("volume wheel step (no drag):");
+    ed->buttonClicked(&ed->buttonChorusParams);  // dial now sets chorus rate
+    ed->sliderDragStarted(&ed->alphaDial);
+    for (double v : {-0.5, 0.0, 0.5}) { ed->alphaDial.setValue(v, juce::dontSendNotification); ed->sliderValueChanged(&ed->alphaDial); }
+    ed->sliderDragEnded(&ed->alphaDial);
+    report("dial drag in chorus-rate mode (3 steps):");
+    delete ed;
+    p->removeListener(&counter);
+    return 0;
+  }
   std::sort(actions.begin(), actions.end(),
             [](auto &x, auto &y) { return x.first < y.first; });
   size_t nextAction = 0;
@@ -219,7 +261,8 @@ int main(int argc, char **argv) {
       if (!e->message.isMetaEvent() && getenv("HOST_VERBOSE"))
         printf("  t=%.4f blockpos=%lld  %s\n", e->message.getTimeStamp(),
                (long long)(s - pos), e->message.getDescription().toRawUTF8());
-      if (!e->message.isMetaEvent())
+      if (!e->message.isMetaEvent() &&
+          !(ignoreProgramChange && e->message.isProgramChange()))
         midi.addEvent(e->message, (int)juce::jlimit<int64_t>(0, n - 1, s - pos));
       idx++;
     }
@@ -292,6 +335,8 @@ int main(int argc, char **argv) {
     }
   }
   printf("allocations inside processBlock: %lu\n", blockAllocs);
+  printf("active patch at the end: %d\n",
+         static_cast<RdPiano_juceAudioProcessor *>(p.get())->activePatch);
   printf("peak output over the whole run: %.1f dBFS\n",
          peakAll > 0 ? 20 * std::log10(peakAll) : -999.0);
   printf("RMS per 100 ms after the last MIDI event (dBFS):\n ");

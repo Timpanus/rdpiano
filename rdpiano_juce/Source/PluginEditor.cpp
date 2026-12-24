@@ -80,6 +80,8 @@ RdPiano_juceAudioProcessorEditor::RdPiano_juceAudioProcessorEditor(
 }
 
 RdPiano_juceAudioProcessorEditor::~RdPiano_juceAudioProcessorEditor() {
+  if (gestureParam)  // closed mid-drag: close the gesture for the host
+    gestureParam->endChangeGesture();
   alphaDial.setLookAndFeel(nullptr);
   audioProcessor.removeChangeListener(this);
 }
@@ -210,7 +212,7 @@ void RdPiano_juceAudioProcessorEditor::buttonClicked(juce::Button *button) {
     tuneMode = !prevTuneMode;
     updateValues();
   } else if (button == &buttonChorusOnOff) {
-    *audioProcessor.chorusEnabled = !*audioProcessor.chorusEnabled;
+    setFromUi(audioProcessor.chorusEnabled, !*audioProcessor.chorusEnabled);
     updateValues();
   } else if (button == &buttonChorusParams) {
     if (!prevChorusRateMode && !prevChorusDepthMode)
@@ -223,7 +225,7 @@ void RdPiano_juceAudioProcessorEditor::buttonClicked(juce::Button *button) {
     }
     updateValues();
   } else if (button == &buttonTremoloOnOff) {
-    *audioProcessor.tremoloEnabled = !*audioProcessor.tremoloEnabled;
+    setFromUi(audioProcessor.tremoloEnabled, !*audioProcessor.tremoloEnabled);
     updateValues();
   } else if (button == &buttonTremoloParams) {
     if (!prevTremoloRateMode && !prevTremoloDepthMode)
@@ -236,7 +238,7 @@ void RdPiano_juceAudioProcessorEditor::buttonClicked(juce::Button *button) {
     }
     updateValues();
   } else if (button == &buttonEfxOnOff) {
-    *audioProcessor.efxEnabled = !*audioProcessor.efxEnabled;
+    setFromUi(audioProcessor.efxEnabled, !*audioProcessor.efxEnabled);
     updateValues();
   } else if (button == &buttonEfxParams) {
     if (!prevEfxPhaserRateMode && !prevEfxPhaserDepthMode)
@@ -257,34 +259,66 @@ void RdPiano_juceAudioProcessorEditor::sliderValueChanged(
     if (tuneMode) {
       audioProcessor.setMasterTune(alphaDial.getValue() * 32767.0);
     } else if (chorusRateMode) {
-      *audioProcessor.chorusRate =
-          floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0);
+      setFromUi(audioProcessor.chorusRate,
+                (int)floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0));
       updateValues();
     } else if (chorusDepthMode) {
-      *audioProcessor.chorusDepth =
-          floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0);
+      setFromUi(audioProcessor.chorusDepth,
+                (int)floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0));
       updateValues();
     } else if (tremoloRateMode) {
-      *audioProcessor.tremoloRate =
-          floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0);
+      setFromUi(audioProcessor.tremoloRate,
+                (int)floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0));
       updateValues();
     } else if (tremoloDepthMode) {
-      *audioProcessor.tremoloDepth =
-          floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0);
+      setFromUi(audioProcessor.tremoloDepth,
+                (int)floor((alphaDial.getValue() / 2.0 + 0.5) * 14.0));
       updateValues();
     } else if (efxPhaserRateMode) {
-      *audioProcessor.efxPhaserRate =
-          juce::jmin(juce::jmax(alphaDial.getValue(), 0.0), 1.0);
+      setFromUi(audioProcessor.efxPhaserRate,
+                (float)juce::jmin(juce::jmax(alphaDial.getValue(), 0.0), 1.0));
       updateValues();
     } else if (efxPhaserDepthMode) {
-      *audioProcessor.efxPhaserDepth =
-          juce::jmin(juce::jmax(alphaDial.getValue(), 0.0), 1.0);
+      setFromUi(audioProcessor.efxPhaserDepth,
+                (float)juce::jmin(juce::jmax(alphaDial.getValue(), 0.0), 1.0));
       updateValues();
     } else {
       audioProcessor.setCurrentProgram((alphaDial.getValue() + 1) * 8);
     }
   } else if (slider == &volumeSlider) {
-    *audioProcessor.volume = volumeSlider.getValue();
+    setFromUi(audioProcessor.volume, (float)volumeSlider.getValue());
+  }
+}
+
+// The parameter the dial sets in its current mode (tune and patch selection
+// are not host parameters).
+juce::AudioProcessorParameter *
+RdPiano_juceAudioProcessorEditor::dialParameter() const {
+  if (chorusRateMode) return audioProcessor.chorusRate;
+  if (chorusDepthMode) return audioProcessor.chorusDepth;
+  if (tremoloRateMode) return audioProcessor.tremoloRate;
+  if (tremoloDepthMode) return audioProcessor.tremoloDepth;
+  if (efxPhaserRateMode) return audioProcessor.efxPhaserRate;
+  if (efxPhaserDepthMode) return audioProcessor.efxPhaserDepth;
+  return nullptr;
+}
+
+void RdPiano_juceAudioProcessorEditor::sliderDragStarted(juce::Slider *slider) {
+  juce::AudioProcessorParameter *param = nullptr;
+  if (slider == &volumeSlider)
+    param = audioProcessor.volume;
+  else if (slider == &alphaDial)
+    param = dialParameter();
+  if (param) {
+    param->beginChangeGesture();
+    gestureParam = param;
+  }
+}
+
+void RdPiano_juceAudioProcessorEditor::sliderDragEnded(juce::Slider *) {
+  if (gestureParam) {
+    gestureParam->endChangeGesture();
+    gestureParam = nullptr;
   }
 }
 

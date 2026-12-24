@@ -86,6 +86,16 @@ private:
   // that are still sounding while other voices are free.
   bool sustain_down = false;
   int sustain_sent = 0;
+  // Sostenuto (CC66) and soft pedal (CC67), sent like the sustain pedal (as
+  // the RD-1000's CPU-A does: 6F/60 and 7F/70, on state changes only).
+  // Sostenuto marks the voices whose keys are down when it is pressed:
+  // key_sostenuto[] mirrors that per key, until the pedal is lifted.
+  bool sostenuto_down = false;
+  bool soft_down = false;
+  bool soft_sent = false;
+  bool key_sostenuto[128] = {0};
+  void setSostenuto(bool down);
+  void setSoft(bool down);
 
   // CPU-A/CPU-B handshake: a new command may only be strobed in when CPU-B
   // is not already running its command handler (hdlr_TMR_IC). CPU-B's

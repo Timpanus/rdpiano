@@ -23,7 +23,8 @@
 class RdPiano_juceAudioProcessor
     : public juce::AudioProcessor,
       public juce::ChangeBroadcaster,
-      public juce::AudioProcessorParameter::Listener {
+      public juce::AudioProcessorParameter::Listener,
+      private juce::Timer {
 public:
   //==============================================================================
   RdPiano_juceAudioProcessor();
@@ -75,6 +76,9 @@ public:
   juce::AudioParameterInt *tremoloRate;
   juce::AudioParameterInt *tremoloDepth;
   juce::AudioParameterBool *efxEnabled;
+  // Optional: bring every patch down to the loudness of the quietest one
+  // (off by default: the original instruments' patches differ by up to 8 dB)
+  juce::AudioParameterBool *levelPatches;
   // juce::AudioParameterBool *efxPhaserOnOff;
   juce::AudioParameterFloat *efxPhaserRate;
   juce::AudioParameterFloat *efxPhaserDepth;
@@ -164,6 +168,13 @@ public:
   DCBlocker<double> phaserDcL{20000.0, 2.0, 2};
   DCBlocker<double> phaserDcR{20000.0, 2.0, 2};
   juce::SmoothedValue<float> volumeSmoothed;
+  juce::SmoothedValue<float> levelSmoothed;  // patch levelling gain
+
+  // MIDI program change: processBlock records it; the timer (message thread)
+  // tells the editor and the host.
+  std::atomic<bool> programChangedByMidi{false};
+  void timerCallback() override;
+  float patchLevelGain() const;  // for the active patch (1 when off)
 
   unsigned long midiMessageCount = 0;
 

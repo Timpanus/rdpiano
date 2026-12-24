@@ -7,6 +7,23 @@ on:
       - '**'
 
 jobs:
+  # Renders fixed MIDI through the emulator and effects and fails if the
+  # output differs from librdpiano/test/golden.txt (see golden.cpp).
+  sound-regression:
+    runs-on: windows-2022
+    steps:
+    - uses: actions/checkout@v3.3.0
+    - name: "Build the sound-regression test"
+      run: >
+           clang++ -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS
+           -I librdpiano/include -I rdpiano_juce/Source
+           librdpiano/test/golden.cpp librdpiano/src/mcu.cpp librdpiano/src/sound_chip.cpp
+           rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
+           -o golden.exe
+      shell: bash
+    - name: "Compare the sound with the reference"
+      run: ./golden.exe --roms roms --check librdpiano/test/golden.txt
+      shell: bash
   build-win:
     runs-on: windows-2022
     steps:
