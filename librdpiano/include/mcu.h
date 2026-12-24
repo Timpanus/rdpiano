@@ -24,7 +24,21 @@ enum
 
 class Mcu {
 public:
-  Mcu(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_progrom, const u8 *temp_paramsrom);
+  // temp_progrom is the CPU-B program ROM as dumped: 0x2000 bytes (RD-200 /
+  // RD-1000, mapped at E000) or 0x4000 bytes (MK-80, mapped at C000).
+  Mcu(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_progrom, const u8 *temp_paramsrom,
+      size_t progrom_size = 0x2000);
+  // True when running the MK-80's 16 KB CPU-B firmware.
+  bool isMk80Firmware() const { return mk80_firmware; }
+
+  // Two CPU-B firmwares can be held: the 8 KB RD-200 / RD-1000 one and the
+  // MK-80's 16 KB one (loadFirmware picks the slot by size). selectFirmware()
+  // only points the CPU at one (false if it was never loaded); resetCpu()
+  // then boots it. resetCpu() keeps the MIDI-side key state, so the keys can
+  // be replayed (prepareReplay before, replayKeys after the program select).
+  void loadFirmware(const u8 *temp_progrom, size_t progrom_size);
+  bool selectFirmware(bool mk80);
+  void resetCpu();
   ~Mcu();
   
   typedef void (Mcu::*op_func)();
@@ -55,6 +69,10 @@ public:
 	// only swaps pointers. The data must outlive its use.
 	static constexpr size_t PARAMS_IMAGE_SIZE = 0x20000;
 	static void buildParamsImage(u8 *out, const u8 *temp_paramsrom, size_t from_addr);
+	// The whole IC18 ROM, unscrambled, with its own program table: for the
+	// MK-80 firmware, whose sound shaping depends on the program number
+	// (select program n with 0x3n).
+	static void buildFullParamsImage(u8 *out, const u8 *temp_paramsrom);
 	void useSounds(const SoundChip::WaveRom *wave, const u8 *paramsImage);
 
 	// True while CPU-B still has commands to take in or is handling one.
@@ -111,7 +129,21 @@ private:
   SoundChip sound_chip;
 
   u8 latch_val = 0x00;
-  u8 program_rom[0x2000];
+  u8 firmware_rom[2][0x4000];
+  bool firmware_loaded[2] = {false, false};
+  const u8 *program_rom = firmware_rom[0];
+  u16 program_rom_mask = 0x1fff;
+  bool mk80_firmware = false;
+  u8 last_select = 0x30;  // program select CPU-B last took in
+  // Keys the running firmware can play. The MK-80 firmware's note tables
+  // cover its keyboard only (it keeps key - 15; keys below 15 or above 113
+  // index past them and corrupt voices): outside the 88 keys A0-C8 notes are
+  // counted, for a later switch of firmware, but not sent, as on an 88-key
+  // instrument.
+  bool firmwareKey(u8 key) const { return !mk80_firmware || (key >= 21 && key <= 108); }
+  // Where CPU-B's command handler reads the CPU-A bus (PC after the read):
+  // the command byte, the two data bytes, and the "clock high" wait.
+  u16 pc_cmd_byte = 0xE12B, pc_data1 = 0xE15E, pc_data2 = 0xE168, pc_clock_high = 0xE15A;
   u8 params_rom[0x20000];        // image built by loadSounds()
   const u8 *params = params_rom;  // image in use (see useSounds)
   u8 ram[0x10000] = {0};
@@ -141,6 +173,8 @@ private:
   PAIR m_counter = {0,0};       // free running counter
   u8 m_pending_tcsr = 0;    // pending IRQ flag for clear IRQflag process
   u16 m_input_capture = 0;  // input capture
+  u16 m_output_compare = 0xffff;  // output compare register (OCR)
+  bool timer_counter = false;     // run the free-running counter and OCF (MK-80)
 
   u8 tcsr_r();
   void tcsr_w(u8 data);

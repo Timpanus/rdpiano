@@ -117,6 +117,11 @@ private:
   bool efxReverbOnOffMode = false;
   bool efxReverbTypeMode = false;
   bool efxReverbBalanceMode = false;
+  // MK-80 tone settings: pressing MK-80 again on an MK-80 patch steps
+  // through Punch, Tightness, Body, Brightness and Stretch (1-5), set with
+  // the dial; 0 = not editing.
+  int mk80Page = 0;
+  juce::AudioProcessorParameter *mk80PageParameter() const;
 
   unsigned long lastMidiMessageCount = 0;
 

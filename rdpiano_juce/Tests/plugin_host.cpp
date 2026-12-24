@@ -33,6 +33,7 @@
 #define _ALLOW_KEYWORD_MACROS
 #include <queue>
 #include <cstdio>
+#include <atomic>
 #define private public
 #include "../../librdpiano/include/mcu.h"
 #undef private
@@ -49,11 +50,18 @@
 juce::AudioProcessor *JUCE_CALLTYPE createPluginFilter();
 
 // Allocation counter: every operator new in this program (plugin code
-// included, it is linked statically) while inProcessBlock is set.
-static bool inProcessBlock = false;
+// included, it is linked statically) while inProcessBlock is set, on the
+// thread running processBlock; other threads (JUCE's timer and message
+// threads) are counted apart.
+static std::atomic<bool> inProcessBlock{false};
 static unsigned long blockAllocs = 0;
+static std::atomic<unsigned long> otherThreadAllocs{0};
+static thread_local bool isAudioThread = false;
 void *operator new(size_t n) {
-  if (inProcessBlock) blockAllocs++;
+  if (inProcessBlock) {
+    if (isAudioThread) blockAllocs++;
+    else otherThreadAllocs++;
+  }
   if (void *q = std::malloc(n ? n : 1)) return q;
   throw std::bad_alloc();
 }
@@ -215,6 +223,38 @@ int main(int argc, char **argv) {
     for (double v : {-0.5, 0.0, 0.5}) { ed->alphaDial.setValue(v, juce::dontSendNotification); ed->sliderValueChanged(&ed->alphaDial); }
     ed->sliderDragEnded(&ed->alphaDial);
     report("dial drag in chorus-rate mode (3 steps):");
+    // MK-80 tone pages: MK-80 pressed again on an MK-80 patch steps through
+    // them; the dial sets the value. HOST_SNAPSHOT=dir saves each page.
+    auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+    rp->setCurrentProgram(8);
+    ed->buttonClicked(&ed->buttonChorusParams);  // leave chorus-rate mode
+    ed->buttonClicked(&ed->buttonChorusParams);
+    ed->updateValues();
+    auto snap = [&](const char *name) {
+      if (const char *dir = getenv("HOST_SNAPSHOT")) {
+        juce::Image img = ed->createComponentSnapshot(ed->getLocalBounds(), true, 2.0f);
+        juce::File f = juce::File(juce::String(dir)).getChildFile(juce::String(name) + ".png");
+        f.deleteFile();
+        juce::FileOutputStream os(f);
+        juce::PNGImageFormat().writeImageToStream(img, os);
+      }
+    };
+    snap("mk80_patch");
+    const char *pages[] = {"punch", "tightness", "body", "brightness", "stretch"};
+    for (int pg = 0; pg < 5; pg++) {
+      ed->buttonClicked(&ed->buttonMk80);
+      ed->sliderDragStarted(&ed->alphaDial);
+      for (double v : {-1.0, 0.25, 0.5}) { ed->alphaDial.setValue(v, juce::dontSendNotification); ed->sliderValueChanged(&ed->alphaDial); }
+      ed->sliderDragEnded(&ed->alphaDial);
+      char what[64];
+      snprintf(what, sizeof what, "MK-80 page %d (%s), dial drag:", ed->mk80Page, pages[pg]);
+      report(what);
+      snap((std::string("mk80_") + pages[pg]).c_str());
+    }
+    ed->buttonClicked(&ed->buttonMk80);  // back to the patch display
+    printf("  after the pages: page %d, punch %d tightness %d body %d brightness %d stretch %d\n",
+           ed->mk80Page, (int)*rp->mk80Punch, (int)*rp->mk80Tightness, (int)*rp->mk80Body,
+           (int)*rp->mk80Brightness, rp->mk80Stretch->getIndex());
     delete ed;
     p->removeListener(&counter);
     return 0;
@@ -280,6 +320,7 @@ int main(int argc, char **argv) {
         printf("  t=%.4f action %s\n", pos / rate, act.toRawUTF8());
     }
     sub.clear();
+    isAudioThread = true;
     inProcessBlock = true;
     p->processBlock(sub, midi);
     inProcessBlock = false;
@@ -335,6 +376,8 @@ int main(int argc, char **argv) {
     }
   }
   printf("allocations inside processBlock: %lu\n", blockAllocs);
+  if (otherThreadAllocs)
+    printf("(allocations on other threads meanwhile: %lu)\n", (unsigned long)otherThreadAllocs);
   printf("active patch at the end: %d\n",
          static_cast<RdPiano_juceAudioProcessor *>(p.get())->activePatch);
   printf("peak output over the whole run: %.1f dBFS\n",

@@ -120,6 +120,8 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
       patchToRomSet[0]->ic5, patchToRomSet[0]->ic6, patchToRomSet[0]->ic7,
       // (const uint8_t *)BinaryData::mks20_cpub_1_0_bin,
       (const uint8_t *)BinaryData::RD200_B_bin, patchToRomSet[0]->ic18);
+  mcu->loadFirmware((const uint8_t *)BinaryData::MK80_B_bin,
+                    BinaryData::MK80_B_binSize);
 
   // Decode every sound set and build every patch's params image now, so a
   // patch change on the audio thread only swaps pointers.
@@ -131,8 +133,11 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
   }
   for (int p = 0; p < getNumPrograms(); p++) {
     paramsImages[p].resize(Mcu::PARAMS_IMAGE_SIZE);
-    Mcu::buildParamsImage(paramsImages[p].data(), patchToRomSet[p]->ic18,
-                          patchToOffset[p]);
+    if (usesMk80Firmware(p))
+      Mcu::buildFullParamsImage(paramsImages[p].data(), patchToRomSet[p]->ic18);
+    else
+      Mcu::buildParamsImage(paramsImages[p].data(), patchToRomSet[p]->ic18,
+                            patchToOffset[p]);
   }
 
   spaceD = new SpaceD();
@@ -187,6 +192,19 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
                    juce::ParameterID{"efxEnabled", 1}, "EFX Enabled", false));
   addParameter(levelPatches = new juce::AudioParameterBool(
                    juce::ParameterID{"levelPatches", 1}, "Level Patches", false));
+  addParameter(mk80Punch = new juce::AudioParameterInt(
+                   juce::ParameterID{"mk80Punch", 1}, "MK-80 Punch", 0, 32, 8));
+  addParameter(mk80Tightness = new juce::AudioParameterInt(
+                   juce::ParameterID{"mk80Tightness", 1}, "MK-80 Tightness", 0,
+                   32, 0));
+  addParameter(mk80Body = new juce::AudioParameterInt(
+                   juce::ParameterID{"mk80Body", 1}, "MK-80 Body", 0, 32, 0));
+  addParameter(mk80Brightness = new juce::AudioParameterInt(
+                   juce::ParameterID{"mk80Brightness", 1}, "MK-80 Brightness",
+                   0, 32, 0));
+  addParameter(mk80Stretch = new juce::AudioParameterChoice(
+                   juce::ParameterID{"mk80Stretch", 1}, "MK-80 Stretch",
+                   juce::StringArray{"Off", "1", "2"}, 0));
   // addParameter(
   //     efxPhaserOnOff = new juce::AudioParameterBool(
   //         juce::ParameterID{"efxPhaserOnOff", 1}, "Phaser Enabled", false));
@@ -218,6 +236,11 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
   // efxPhaserOnOff->addListener(this);
   efxPhaserRate->addListener(this);
   efxPhaserDepth->addListener(this);
+  mk80Punch->addListener(this);
+  mk80Tightness->addListener(this);
+  mk80Body->addListener(this);
+  mk80Brightness->addListener(this);
+  mk80Stretch->addListener(this);
 
   chorusMix = *chorusEnabled ? 1.0f : 0.0f;
   phaserMix = *efxEnabled ? 1.0f : 0.0f;
@@ -358,6 +381,7 @@ void RdPiano_juceAudioProcessor::mcuReset() {
   handledSerial = serial;
   transition = Transition::Idle;
   transitionGain = 1.0f;
+  mcu->selectFirmware(usesMk80Firmware(activePatch));
   mcu->useSounds(patchWave(activePatch), paramsImages[activePatch].data());
   sourceSampleRate = sampleRates[activePatch];
 
@@ -365,17 +389,22 @@ void RdPiano_juceAudioProcessor::mcuReset() {
 
   u8 tuneMsb, tuneLsb;
   tuneBytes(activeTune, tuneMsb, tuneLsb);
+  const u8 select = programSelect(activePatch);
 
   // MCU handshake
-  mcu->commands_queue.push(0x30);
+  mcu->commands_queue.push(select);
   mcu->commands_queue.push(0xE0);
   mcu->commands_queue.push(tuneMsb);
   mcu->commands_queue.push(tuneLsb);
   for (size_t cycle = 0; cycle < 1024; cycle++) {
     mcu->generate_next_sample();
   }
-  mcu->commands_queue.push(0x31);
-  mcu->commands_queue.push(0x30);
+  mcu->commands_queue.push(select ^ 1);
+  mcu->commands_queue.push(select);
+  for (int &v : sentMk80)
+    v = -1;
+  if (mcu->isMk80Firmware())
+    sendMk80Changes();
 
   mcuLock.exit();
 }
@@ -392,24 +421,38 @@ void RdPiano_juceAudioProcessor::applyRequestedChange(int &emuRate) {
 
   if (patch != activePatch || tune != activeTune)
     mcu->prepareReplay();  // before any program select drops the voices
+  bool rebooted = false;
   if (patch != activePatch) {
+    // RD-1000 and MK-80 patches run on different CPU-B firmware: boot the
+    // other one (the key state is kept for the replay).
+    if (usesMk80Firmware(patch) != mcu->isMk80Firmware()) {
+      mcu->selectFirmware(usesMk80Firmware(patch));
+      mcu->resetCpu();
+      rebooted = true;
+      for (int &v : sentMk80)
+        v = -1;
+    }
     mcu->useSounds(patchWave(patch), paramsImages[patch].data());
     activePatch = patch;
     emuRate = sampleRates[patch];
     sourceSampleRate = emuRate;
-    transitionSteps[transitionStepCount++] = {0, {0x31, 0x30, 0}, 2};
+    const u8 select = programSelect(patch);
+    transitionSteps[transitionStepCount++] = {0, {(u8)(select ^ 1), select, 0}, 2};
   }
-  if (tune != activeTune) {
+  if (tune != activeTune || rebooted) {
     // The firmware needs time between these (the old message-thread version
     // ran 100 frames at the 20 kHz pace, 5 ms): without it CPU-B goes astray.
     activeTune = tune;
     u8 msb, lsb;
     tuneBytes(tune, msb, lsb);
     const int wait = emuRate / 200;  // 5 ms
-    transitionSteps[transitionStepCount++] = {0, {0x30, 0, 0}, 1};
+    const u8 select = programSelect(activePatch);
+    transitionSteps[transitionStepCount++] = {0, {select, 0, 0}, 1};
     transitionSteps[transitionStepCount++] = {wait, {0xE0, msb, lsb}, 3};
-    transitionSteps[transitionStepCount++] = {wait, {0x30, 0, 0}, 1};
+    transitionSteps[transitionStepCount++] = {wait, {select, 0, 0}, 1};
   }
+  if (rebooted && mcu->isMk80Firmware())
+    addMk80Steps(emuRate / 200);
 
   if (transitionStepCount == 0) {  // changed back meanwhile: voices kept
     transition = Transition::FadeIn;
@@ -466,6 +509,59 @@ float RdPiano_juceAudioProcessor::nextTransitionGain(int emuRate) {
     return transitionGain;
   }
   return 1.0f;
+}
+
+// MK-80 tone settings in CPU-B's order: brightness, punch (command 0x92),
+// stretch (0x93), tightness, body (0x94).
+int RdPiano_juceAudioProcessor::mk80Settings(int *out) const {
+  out[0] = *mk80Brightness;
+  out[1] = *mk80Punch;
+  out[2] = mk80Stretch->getIndex();
+  out[3] = *mk80Tightness;
+  out[4] = *mk80Body;
+  return 5;
+}
+
+// After the MK-80 firmware was booted within a transition: send every
+// setting (its power-on values may differ from the parameters).
+int RdPiano_juceAudioProcessor::addMk80Steps(int waitBefore) {
+  int v[5];
+  mk80Settings(v);
+  const CommandStep steps[3] = {
+      {waitBefore, {0x92, (u8)v[0], (u8)v[1]}, 3},
+      {0, {0x93, (u8)v[2], 0}, 3},
+      {0, {0x94, (u8)v[3], (u8)v[4]}, 3}};
+  int added = 0;
+  for (const CommandStep &st : steps)
+    if (transitionStepCount < (int)(sizeof(transitionSteps) / sizeof(transitionSteps[0]))) {
+      transitionSteps[transitionStepCount++] = st;
+      added++;
+    }
+  for (int i = 0; i < 5; i++)
+    sentMk80[i] = v[i];
+  return added;
+}
+
+// Audio thread: send the MK-80 settings that changed (each command only
+// stores values; notes struck from then on use them).
+void RdPiano_juceAudioProcessor::sendMk80Changes() {
+  int v[5];
+  mk80Settings(v);
+  auto &q = mcu->commands_queue;
+  if ((v[0] != sentMk80[0] || v[1] != sentMk80[1]) && q.space() >= 3) {
+    q.push(0x92); q.push((u8)v[0]); q.push((u8)v[1]);
+    sentMk80[0] = v[0];
+    sentMk80[1] = v[1];
+  }
+  if (v[2] != sentMk80[2] && q.space() >= 3) {
+    q.push(0x93); q.push((u8)v[2]); q.push(0);
+    sentMk80[2] = v[2];
+  }
+  if ((v[3] != sentMk80[3] || v[4] != sentMk80[4]) && q.space() >= 3) {
+    q.push(0x94); q.push((u8)v[3]); q.push((u8)v[4]);
+    sentMk80[3] = v[3];
+    sentMk80[4] = v[4];
+  }
 }
 
 //==============================================================================
@@ -647,6 +743,14 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     int rate = this->sourceSampleRate.load();
     mcuLock.enter();
     applyRequestedChange(rate);
+    mcuLock.exit();
+  }
+
+  // MK-80 tone settings changed (not while a change is switching patch)
+  if (mcu->isMk80Firmware() && (transition == Transition::Idle ||
+                                transition == Transition::FadeIn)) {
+    mcuLock.enter();
+    sendMk80Changes();
     mcuLock.exit();
   }
 
@@ -909,6 +1013,11 @@ void RdPiano_juceAudioProcessor::getStateInformation(
   xml->setAttribute("efxPhaserRate", (float)*efxPhaserRate);
   xml->setAttribute("efxPhaserDepth", (float)*efxPhaserDepth);
   xml->setAttribute("levelPatches", (bool)*levelPatches);
+  xml->setAttribute("mk80Punch", (int)*mk80Punch);
+  xml->setAttribute("mk80Tightness", (int)*mk80Tightness);
+  xml->setAttribute("mk80Body", (int)*mk80Body);
+  xml->setAttribute("mk80Brightness", (int)*mk80Brightness);
+  xml->setAttribute("mk80Stretch", mk80Stretch->getIndex());
   copyXmlToBinary(*xml, destData);
 }
 
@@ -935,6 +1044,13 @@ void RdPiano_juceAudioProcessor::setStateInformation(const void *data,
       *efxPhaserDepth =
           (float)xmlState->getDoubleAttribute("efxPhaserDepth", 0.8);
       *levelPatches = (bool)xmlState->getBoolAttribute("levelPatches", false);
+      *mk80Punch = juce::jlimit(0, 32, xmlState->getIntAttribute("mk80Punch", 8));
+      *mk80Tightness =
+          juce::jlimit(0, 32, xmlState->getIntAttribute("mk80Tightness", 0));
+      *mk80Body = juce::jlimit(0, 32, xmlState->getIntAttribute("mk80Body", 0));
+      *mk80Brightness =
+          juce::jlimit(0, 32, xmlState->getIntAttribute("mk80Brightness", 0));
+      *mk80Stretch = juce::jlimit(0, 2, xmlState->getIntAttribute("mk80Stretch", 0));
     }
   }
 

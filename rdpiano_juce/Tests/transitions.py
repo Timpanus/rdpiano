@@ -204,6 +204,41 @@ for lv in ('0', '1'):
 rows.append(('K Level Patches on Piano 1 (expected -8.17 dB)', res,
              'off %.2f dB, on %.2f dB: difference %+.2f dB' % (xs[0], xs[1], xs[1] - xs[0]), ''))
 
+# L: keys and pedal held through firmware switches (MKS-20 patches run on the
+# RD-1000 firmware, MK-80 patches on the MK-80's own)
+ev = chord(0.1, 4.2) + [(0.05, [0xB0, 64, 127]), (4.0, [0xB0, 64, 0])]
+x, sr, res = run('L_firmware_switch', ev,
+                 [(1.5, 'program=12'), (2.5, 'program=1'), (3.3, 'program=14')])
+rows.append(('L held keys + pedal, patch 0->12 (MK-80 fw)->1 (RD fw)->14 (MK-80 fw)', res,
+             'RMS 1.0-1.4 %.1f | 1.7-2.4 %.1f | 2.7-3.2 %.1f | 3.5-3.9 %.1f | 5.5-6 %.1f dB' % (
+                 rms(x, sr, 1.0, 1.4), rms(x, sr, 1.7, 2.4), rms(x, sr, 2.7, 3.2),
+                 rms(x, sr, 3.5, 3.9), rms(x, sr, 5.5, 6.0)),
+             'click in fade-out/switch: %s dB' % ', '.join(
+                 '%.1f' % click(x, sr, t + lat, 1.0, 1.4, True) for t in (1.5, 2.5, 3.3))))
+
+# M: MK-80 tone settings (A. Piano 1): level while held, decay after release
+ev = chord(0.3, 1.0)
+out = []
+for label, sets in (('default', []), ('Tightness 32', ['MK-80 Tightness=1']),
+                    ('Body 32', ['MK-80 Body=1']), ('Brightness 32', ['MK-80 Brightness=1']),
+                    ('Punch 0', ['MK-80 Punch=0']), ('Punch 32', ['MK-80 Punch=1'])):
+    extra = []
+    for st in sets:
+        extra += ['--set', st]
+    x, sr, res = run('M_tone_' + label.replace(' ', ''), ev, [(0.0, 'program=12')], extra=extra)
+    out.append('%s: held %.1f, +60 ms after release %.1f dB' % (
+        label, rms(x, sr, 0.4, 0.95), rms(x, sr, 1.06, 1.12)))
+rows.append(('M MK-80 tone settings on A. Piano 1', res, ' | '.join(out[:3]), ' | '.join(out[3:])))
+
+# N: tone settings changed while keys are held (sent straight to CPU-B)
+x, sr, res = run('N_tone_live', chord(0.1, 3.0),
+                 [(0.0, 'program=8'), (1.0, 'MK-80 Body=1'), (1.5, 'MK-80 Stretch=0.5'),
+                  (2.0, 'MK-80 Punch=1')])
+rows.append(('N MK-80 Body/Stretch/Punch changed while keys held', res,
+             'RMS 0.5-0.95 %.1f | 1.1-1.45 %.1f | 2.1-2.9 %.1f | 4-4.5 %.1f dB' % (
+                 rms(x, sr, 0.5, 0.95), rms(x, sr, 1.1, 1.45), rms(x, sr, 2.1, 2.9), rms(x, sr, 4.0, 4.5)),
+             'clicks %s dB' % ', '.join('%.1f' % click(x, sr, t + lat, 0.5, 0.95) for t in (1.0, 1.5, 2.0))))
+
 for name, res, a, b in rows:
     print(name)
     print('   ', ' | '.join(res))

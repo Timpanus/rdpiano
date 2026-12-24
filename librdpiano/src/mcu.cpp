@@ -235,7 +235,9 @@ const u8 Mcu::cycles_63701[256] =
 };
 
 #define TCSR_IEDG   0x02
+#define TCSR_EOCI   0x08
 #define TCSR_EICI   0x10
+#define TCSR_OCF    0x40
 #define TCSR_ICF    0x80
 #define CT      m_counter.w.l
 
@@ -251,17 +253,68 @@ const u8 Mcu::cycles_63701[256] =
   bitswap<8>(_data,7,0,6,1,5,2,4,3)
 
 
-Mcu::Mcu(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_progrom, const u8 *temp_paramsrom)
+Mcu::Mcu(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_progrom, const u8 *temp_paramsrom,
+         size_t progrom_size)
   : sound_chip(temp_ic5, temp_ic6, temp_ic7)
 {
-  for (size_t srcpos = 0x00; srcpos < 0x2000; srcpos++) {
-    program_rom[srcpos] = UNSCRAMBLE_DATA_CPUB(temp_progrom[UNSCRAMBLE_ADDR_CPUB(srcpos)]);
-  }
+  loadFirmware(temp_progrom, progrom_size);
+  selectFirmware(progrom_size >= 0x4000);
 
   loadSounds(temp_ic5, temp_ic6, temp_ic7, temp_paramsrom, 0x00);
 }
 
+void Mcu::loadFirmware(const u8 *temp_progrom, size_t progrom_size)
+{
+  const int slot = progrom_size >= 0x4000 ? 1 : 0;
+  const size_t size = slot ? 0x4000 : 0x2000;
+  for (size_t srcpos = 0x00; srcpos < size; srcpos++) {
+    firmware_rom[slot][srcpos] = UNSCRAMBLE_DATA_CPUB(temp_progrom[UNSCRAMBLE_ADDR_CPUB(srcpos)]);
+  }
+  firmware_loaded[slot] = true;
+}
+
+bool Mcu::selectFirmware(bool mk80)
+{
+  const int slot = mk80 ? 1 : 0;
+  if (!firmware_loaded[slot])
+    return false;
+  mk80_firmware = mk80;
+  program_rom = firmware_rom[slot];
+  program_rom_mask = mk80 ? 0x3fff : 0x1fff;
+  if (mk80) {
+    // Same handshake code as the RD-200's, at icf_alternate_handler ($C2CB).
+    pc_cmd_byte = 0xC2D5;
+    pc_data1 = 0xC308;
+    pc_data2 = 0xC312;
+    pc_clock_high = 0xC304;
+  } else {
+    pc_cmd_byte = 0xE12B;
+    pc_data1 = 0xE15E;
+    pc_data2 = 0xE168;
+    pc_clock_high = 0xE15A;
+  }
+  // The MK-80's output-compare interrupt runs auto-release, auto bend and
+  // the envelope-rate tick, so the free-running counter has to run.
+  timer_counter = mk80;
+  return true;
+}
+
 void Mcu::reset()
+{
+  std::fill(std::begin(key_count), std::end(key_count), 0);
+  std::fill(std::begin(key_sustained), std::end(key_sustained), false);
+  std::fill(std::begin(replay_vel), std::end(replay_vel), 0);
+  std::fill(std::begin(strike_vel), std::end(strike_vel), 0);
+  std::fill(std::begin(replayed), std::end(replayed), false);
+  sustain_down = false;
+  sostenuto_down = false;
+  soft_down = false;
+  std::fill(std::begin(key_sostenuto), std::end(key_sostenuto), false);
+
+  resetCpu();
+}
+
+void Mcu::resetCpu()
 {
   m_ppc.d = 0;
   m_pc.d = 0;
@@ -273,6 +326,10 @@ void Mcu::reset()
   m_nmi_state = 0;
   m_nmi_pending = 0;
   std::fill(std::begin(m_irq_state), std::end(m_irq_state), 0);
+  m_tcsr = 0;
+  m_pending_tcsr = 0;
+  m_counter.d = 0;
+  m_output_compare = 0xffff;
 
   m_cc = 0xc0;
   SEI; /* IRQ disabled */
@@ -284,20 +341,12 @@ void Mcu::reset()
 
   m_in_cmd = false;
   m_cmd_sp = 0;
-  std::fill(std::begin(key_count), std::end(key_count), 0);
-  std::fill(std::begin(key_sustained), std::end(key_sustained), false);
-  std::fill(std::begin(replay_vel), std::end(replay_vel), 0);
-  std::fill(std::begin(strike_vel), std::end(strike_vel), 0);
-  std::fill(std::begin(replayed), std::end(replayed), false);
   // bytes queued for the previous run would reach a firmware that knows
   // nothing of them (e.g. a note-on whose key state was just cleared)
   commands_queue.clear();
-  sustain_down = false;
-  sustain_sent = 0;  // CPU-B starts with the pedal up
-  sostenuto_down = false;
-  soft_down = false;
+  sustain_sent = 0;  // CPU-B starts with the pedals up
   soft_sent = false;
-  std::fill(std::begin(key_sostenuto), std::end(key_sostenuto), false);
+  last_select = 0x30;
 
   // We need to run the CPU for a bit before being able to send commands to it
   for (size_t i = 0; i < 1024 * 8; i++)
@@ -341,6 +390,13 @@ void Mcu::check_irq_lines()
 
     if (!(CC & 0x10))
       enter_interrupt("ICI", 0xfff6);
+  }
+  else if ((m_tcsr & (TCSR_EOCI|TCSR_OCF)) == (TCSR_EOCI|TCSR_OCF))
+  {
+    m_wai_state &= ~M6800_SLP;
+
+    if (!(CC & 0x10))
+      enter_interrupt("OCI", 0xfff4);
   }
 }
 
@@ -397,6 +453,15 @@ void Mcu::enter_interrupt(const char *message, u16 irq_vector)
 void Mcu::increment_counter(int amount)
 {
   m_icount -= amount;
+  if (timer_counter && amount > 0) {
+    u16 before = CT;
+    CT = (u16)(before + amount);
+    // Output compare matched on one of the counts just passed
+    if ((u16)(m_output_compare - before - 1) < (u16)amount) {
+      m_tcsr |= TCSR_OCF;
+      m_pending_tcsr |= TCSR_OCF;
+    }
+  }
 }
 
 void Mcu::execute_set_input(int irqline, int state)
@@ -494,14 +559,14 @@ u8 Mcu::read_byte(u16 addr)
 {
   // program rom
   if (addr >= 0xc000)
-    return program_rom[(addr - 0xc000) & 0xdfff];
+    return program_rom[addr & program_rom_mask];
   
   // port 1 DATA
   else if (addr == 0x0002) {
     u8 data_comm_bus = 0xff;
 
     // HACK: only works with the RD200 ROM
-    if (!commands_queue.empty() && (PCD == 0xE12B || PCD == 0xE15E || PCD == 0xE168))
+    if (!commands_queue.empty() && (PCD == pc_cmd_byte || PCD == pc_data1 || PCD == pc_data2))
     // if (!commands_queue.empty() && (PCD == 0xE0E4 || PCD == 0xE111 || PCD == 0xE11B))
     {
       data_comm_bus = commands_queue.front();
@@ -511,7 +576,8 @@ u8 Mcu::read_byte(u16 addr)
       // state. Re-send it if the pedal is still down (once, after the last
       // of several program selects in a row: a repeated pedal-down is what
       // desynchronises CPU-B's voice queues).
-      if (PCD == 0xE12B && (data_comm_bus & 0xF0) == 0x30) {
+      if (PCD == pc_cmd_byte && (data_comm_bus & 0xF0) == 0x30) {
+        last_select = data_comm_bus;
         sustain_sent = 0;
         bool another_select = !commands_queue.empty() &&
                               (commands_queue.front() & 0xF0) == 0x30;
@@ -522,7 +588,7 @@ u8 Mcu::read_byte(u16 addr)
         // the soft pedal too (sostenuto marks voices, which the select
         // drops: replayKeys re-creates it)
         soft_sent = false;
-        if (soft_down && !another_select) {
+        if (soft_down && !another_select && !mk80_firmware) {
           commands_queue.push(0x7F);
           soft_sent = true;
         }
@@ -539,7 +605,7 @@ u8 Mcu::read_byte(u16 addr)
     // printf("%04x: read port2\n", PCD);
 
     // HACK: only works with the RD200 ROM
-    if (PCD == 0xE15A) return 0xFF;
+    if (PCD == pc_clock_high) return 0xFF;
     // if (PCD == 0xE10D) return 0xFF;
     return 0x00;
   }
@@ -554,6 +620,16 @@ u8 Mcu::read_byte(u16 addr)
   }
   else if (addr == 0x000e)
     return (m_input_capture >> 8) & 0xff;
+
+  // free-running counter and output compare (used by the MK-80 firmware)
+  else if (timer_counter && addr == 0x0009)
+    return (CT >> 8) & 0xff;
+  else if (timer_counter && addr == 0x000a)
+    return CT & 0xff;
+  else if (timer_counter && addr == 0x000b)
+    return (m_output_compare >> 8) & 0xff;
+  else if (timer_counter && addr == 0x000c)
+    return m_output_compare & 0xff;
   
   else if (addr < 0x20) {
     printf("%04x: unk device read %04x\n", addr, PCD);
@@ -601,6 +677,16 @@ void Mcu::write_byte(u16 addr, u8 data)
   // tcsr
   else if (addr == 0x0008) {
     tcsr_w(data);
+  }
+
+  // output compare register: a write clears OCF once TCSR was read with it set
+  else if (timer_counter && (addr == 0x000b || addr == 0x000c)) {
+    if (addr == 0x000b)
+      m_output_compare = (u16)((data << 8) | (m_output_compare & 0xff));
+    else
+      m_output_compare = (u16)((m_output_compare & 0xff00) | data);
+    if (!(m_pending_tcsr & TCSR_OCF))
+      m_tcsr &= ~TCSR_OCF;
   }
   
   else if (addr < 0x20) {
@@ -679,6 +765,9 @@ void Mcu::setSostenuto(bool down)
 void Mcu::setSoft(bool down)
 {
   soft_down = down;
+  // The MK-80 firmware has no soft-pedal command (its 0x7n entry is empty)
+  if (mk80_firmware)
+    return;
   if (down != soft_sent && commands_queue.space() >= 1) {
     commands_queue.push(down ? 0x7F : 0x70);
     soft_sent = down;
@@ -693,6 +782,8 @@ void Mcu::releaseAllKeys()
         return;
       key_count[key] = 0;
       key_sustained[key] = sustain_down;
+      if (!firmwareKey(key))
+        continue;
       commands_queue.push(0xB0);
       commands_queue.push(key);
       commands_queue.push(0x00);
@@ -711,7 +802,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     // was loaded (as firmware program 0); the other program slots are 0xFF
     // filler and would make CPU-B program voices with garbage. Re-select the
     // loaded patch. Switching patches is done by the host (loadSounds).
-    commands_queue.push(0x30);
+    // (On the MK-80 firmware: the program last selected.)
+    commands_queue.push(last_select);
   }
 
   // note off
@@ -726,6 +818,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     if (--key_count[key] > 0)
       return;
     key_sustained[key] = sustain_down;
+    if (!firmwareKey(key))
+      return;
     commands_queue.push(0xB0);
     commands_queue.push(key);
     commands_queue.push(0x00);
@@ -739,7 +833,7 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     // Release it first, like lifting and re-striking the key.
     if (commands_queue.space() < 6)
       return;  // queue full: drop the whole note
-    if (key_count[key]) {
+    if (key_count[key] && firmwareKey(key)) {
       commands_queue.push(0xB0);
       commands_queue.push(key);
       commands_queue.push(0x00);
@@ -750,6 +844,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     replay_vel[key] = data3;
     strike_vel[key] = data3;
     replayed[key] = false;
+    if (!firmwareKey(key))
+      return;  // counted (for a later switch of firmware), not played
     commands_queue.push(0xC0);
     commands_queue.push(key);
     commands_queue.push(data3);
@@ -800,6 +896,13 @@ void Mcu::loadSounds(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7,
   params = params_rom;
 }
 
+void Mcu::buildFullParamsImage(u8 *out, const u8 *temp_paramsrom)
+{
+  for (size_t srcpos = 0x00; srcpos < 0x20000; srcpos++) {
+    out[srcpos] = UNSCRAMBLE_DATA_CPUB(temp_paramsrom[UNSCRAMBLE_ADDR_PARAMS(srcpos)]);
+  }
+}
+
 void Mcu::buildParamsImage(u8 *out, const u8 *temp_paramsrom, size_t from_addr)
 {
   std::vector<u8> params_rom_tmp(0x20000);
@@ -837,8 +940,12 @@ void Mcu::prepareReplay()
   int level[128] = {0};
   for (int v = 0; v < 16; v++) {
     int lv = sound_chip.voice_level(v);
-    u8 key = ram[0x30 + v] & 0x7f;
-    if ((ram[0x50 + v] & 0x01) && lv > level[key])
+    // voice -> key: the RD-200 firmware keeps the key at $30+v and marks a
+    // voice in use with bit 0 of $50+v; the MK-80 firmware keeps key - 15
+    // at $20+v and a non-zero state at $40+v
+    int key = mk80_firmware ? (ram[0x20 + v] & 0x7f) + 15 : ram[0x30 + v] & 0x7f;
+    bool used = mk80_firmware ? ram[0x40 + v] != 0 : (ram[0x50 + v] & 0x01) != 0;
+    if (used && key < 128 && lv > level[key])
       level[key] = lv;
   }
   // note-ons CPU-B has not taken in yet (no voice so far): their velocity
@@ -871,7 +978,7 @@ void Mcu::prepareReplay()
 void Mcu::replayKeys()
 {
   auto audible = [this](int key) {
-    return replay_vel[key] &&
+    return replay_vel[key] && firmwareKey((u8)key) &&
            (key_count[key] || key_sustained[key] || key_sostenuto[key]);
   };
   auto strike = [this](u8 key) {

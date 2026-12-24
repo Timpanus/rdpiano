@@ -86,6 +86,19 @@ public:
   // juce::AudioParameterInt *efxReverbType;
   // juce::AudioParameterFloat *efxReverbBalance;
 
+  // MK-80 patches play on the MK-80's own CPU-B firmware, which has these
+  // tone controls (0-32 like the instrument's panel; the firmware's own
+  // power-on values as defaults). Punch speeds up the damping when a key is
+  // released or struck again; Tightness, Body and Brightness raise the
+  // envelope levels of the bass, middle and treble partials (per patch,
+  // note and partial weights); Stretch selects one of the stretch tunings.
+  juce::AudioParameterInt *mk80Punch;
+  juce::AudioParameterInt *mk80Tightness;
+  juce::AudioParameterInt *mk80Body;
+  juce::AudioParameterInt *mk80Brightness;
+  juce::AudioParameterChoice *mk80Stretch;
+  static bool usesMk80Firmware(int patch) { return patch >= 8; }
+
   // Patch and master tune as last requested (shown by the editor). Requests
   // can come from any thread; the audio thread applies them between a short
   // fade-out and fade-in (see the transition below), so changing patch or
@@ -150,10 +163,21 @@ public:
     u8 bytes[3];
     int count;
   };
-  CommandStep transitionSteps[4];
+  CommandStep transitionSteps[8];
   int transitionStepCount = 0;
   int transitionStepIndex = 0;
   void applyRequestedChange(int &emuRate);
+  // Program select byte of a patch: the MK-80 firmware is given the real
+  // IC18 program table (0x30 + program), the RD-200 firmware a one-patch
+  // table (0x30).
+  static u8 programSelect(int patch) {
+    return usesMk80Firmware(patch) ? (u8)(0x30 | (patch - 8)) : (u8)0x30;
+  }
+  // MK-80 tone settings last sent to CPU-B (audio thread; -1 = not sent)
+  int sentMk80[5] = {-1, -1, -1, -1, -1};
+  int mk80Settings(int *out) const;  // current parameter values, returns 5
+  int addMk80Steps(int waitBefore);   // queue all of them as command steps
+  void sendMk80Changes();
   float nextTransitionGain(int emuRate);
   static void tuneBytes(int tune, u8 &msb, u8 &lsb);
   static double tuneHz(int tune);  // A4 for a masterTune value
