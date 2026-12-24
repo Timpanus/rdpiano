@@ -294,6 +294,10 @@ void Mcu::reset()
   commands_queue.clear();
   sustain_down = false;
   sustain_sent = 0;  // CPU-B starts with the pedal up
+  sostenuto_down = false;
+  soft_down = false;
+  soft_sent = false;
+  std::fill(std::begin(key_sostenuto), std::end(key_sostenuto), false);
 
   // We need to run the CPU for a bit before being able to send commands to it
   for (size_t i = 0; i < 1024 * 8; i++)
@@ -515,6 +519,13 @@ u8 Mcu::read_byte(u16 addr)
           commands_queue.push(0x5F);
           sustain_sent = 1;
         }
+        // the soft pedal too (sostenuto marks voices, which the select
+        // drops: replayKeys re-creates it)
+        soft_sent = false;
+        if (soft_down && !another_select) {
+          commands_queue.push(0x7F);
+          soft_sent = true;
+        }
       }
       // printf("data\n");
     }
@@ -648,6 +659,32 @@ s32 Mcu::generate_next_sample(bool sampleRate32)
   return sample;
 }
 
+void Mcu::setSostenuto(bool down)
+{
+  if (down == sostenuto_down || commands_queue.space() < 1)
+    return;
+  sostenuto_down = down;
+  if (down) {
+    // CPU-B marks the voices whose keys are down (note-ons still queued
+    // are taken in first, as the queue keeps their order)
+    for (int key = 0; key < 128; key++)
+      key_sostenuto[key] = key_count[key] > 0;
+    commands_queue.push(0x6F);
+  } else {
+    std::fill(std::begin(key_sostenuto), std::end(key_sostenuto), false);
+    commands_queue.push(0x60);
+  }
+}
+
+void Mcu::setSoft(bool down)
+{
+  soft_down = down;
+  if (down != soft_sent && commands_queue.space() >= 1) {
+    commands_queue.push(down ? 0x7F : 0x70);
+    soft_sent = down;
+  }
+}
+
 void Mcu::releaseAllKeys()
 {
   for (u8 key = 0; key < 128; key++) {
@@ -729,6 +766,16 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     }
   }
 
+  // sostenuto
+  else if (command == 0xB && data2 == 66) {
+    setSostenuto(data3 >= 64);
+  }
+
+  // soft pedal
+  else if (command == 0xB && data2 == 67) {
+    setSoft(data3 >= 64);
+  }
+
   // all sound off / reset all controllers / all notes off
   else if (command == 0xB && (data2 == 120 || data2 == 121 || data2 == 123)) {
     if (data2 != 121)
@@ -740,6 +787,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
         commands_queue.push(0x50);
         sustain_sent = 0;
       }
+      setSostenuto(false);
+      setSoft(false);
     }
   }
 }
@@ -799,7 +848,7 @@ void Mcu::prepareReplay()
       pending_vel[commands_queue.at(i + 1) & 0x7f] = commands_queue.at(i + 2);
   for (int key = 0; key < 128; key++) {
     u8 vel = 0;
-    if (!key_count[key] && !key_sustained[key]) {
+    if (!key_count[key] && !key_sustained[key] && !key_sostenuto[key]) {
       vel = 0;
     } else if (pending_vel[key]) {
       vel = pending_vel[key];
@@ -821,11 +870,11 @@ void Mcu::prepareReplay()
 
 void Mcu::replayKeys()
 {
-  for (u8 key = 0; key < 128; key++) {
-    if (!replay_vel[key] || (!key_count[key] && !key_sustained[key]))
-      continue;
-    if (commands_queue.space() < 9)
-      return;
+  auto audible = [this](int key) {
+    return replay_vel[key] &&
+           (key_count[key] || key_sustained[key] || key_sostenuto[key]);
+  };
+  auto strike = [this](u8 key) {
     commands_queue.push(0xB0);
     commands_queue.push(key);
     commands_queue.push(0x00);
@@ -834,10 +883,40 @@ void Mcu::replayKeys()
     commands_queue.push(replay_vel[key]);
     replayed[key] = true;
     replay_frame[key] = frame_count;
-    if (!key_count[key]) {  // only held by the pedal: release it again
-      commands_queue.push(0xB0);
-      commands_queue.push(key);
-      commands_queue.push(0x00);
-    }
+  };
+  auto release = [this](u8 key) {
+    commands_queue.push(0xB0);
+    commands_queue.push(key);
+    commands_queue.push(0x00);
+  };
+
+  // Sostenuto marks the voices whose keys are down when CPU-B gets 6F, so:
+  // strike the keys it held, press it again, release those of them whose
+  // keys are up, and only then strike the other keys.
+  bool any_sostenuto = false;
+  for (u8 key = 0; key < 128; key++) {
+    if (!audible(key) || !key_sostenuto[key])
+      continue;
+    if (commands_queue.space() < 6)
+      return;
+    strike(key);
+    any_sostenuto = true;
+  }
+  if (any_sostenuto && sostenuto_down) {
+    commands_queue.push(0x6F);
+    for (u8 key = 0; key < 128; key++)
+      if (audible(key) && key_sostenuto[key] && !key_count[key] &&
+          commands_queue.space() >= 3)
+        release(key);
+  }
+
+  for (u8 key = 0; key < 128; key++) {
+    if (!audible(key) || key_sostenuto[key])
+      continue;
+    if (commands_queue.space() < 9)
+      return;
+    strike(key);
+    if (!key_count[key])  // only held by the sustain pedal: release it again
+      release(key);
   }
 }

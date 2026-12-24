@@ -185,6 +185,8 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
                    6));                                  // default value
   addParameter(efxEnabled = new juce::AudioParameterBool(
                    juce::ParameterID{"efxEnabled", 1}, "EFX Enabled", false));
+  addParameter(levelPatches = new juce::AudioParameterBool(
+                   juce::ParameterID{"levelPatches", 1}, "Level Patches", false));
   // addParameter(
   //     efxPhaserOnOff = new juce::AudioParameterBool(
   //         juce::ParameterID{"efxPhaserOnOff", 1}, "Phaser Enabled", false));
@@ -219,12 +221,15 @@ RdPiano_juceAudioProcessor::RdPiano_juceAudioProcessor()
 
   chorusMix = *chorusEnabled ? 1.0f : 0.0f;
   phaserMix = *efxEnabled ? 1.0f : 0.0f;
+
+  startTimerHz(20);  // see timerCallback
   // efxReverbOnOff->addListener(this);
   // efxReverbType->addListener(this);
   // efxReverbBalance->addListener(this);
 }
 
 RdPiano_juceAudioProcessor::~RdPiano_juceAudioProcessor() {
+  stopTimer();
   releaseResources();
   if (resampleL)
     resample_close(resampleL);
@@ -237,6 +242,28 @@ RdPiano_juceAudioProcessor::~RdPiano_juceAudioProcessor() {
   spaceD = 0;
   delete phaser;
   phaser = 0;
+}
+
+// Message thread: a MIDI program change was applied on the audio thread.
+void RdPiano_juceAudioProcessor::timerCallback() {
+  if (programChangedByMidi.exchange(false)) {
+    sendChangeMessage();  // editor
+    updateHostDisplay(ChangeDetails().withProgramChanged(true));
+  }
+}
+
+// Patch levelling: each patch brought down to the loudness of the quietest
+// (MKS-20 Harpsichord). Measured with chorus on and off (the chorus adds the
+// same ~4.3 dB to every patch): K-weighted loudness of a fixed phrase of
+// chords and a melody at three velocities. Attenuation only, so levelling
+// never adds level.
+float RdPiano_juceAudioProcessor::patchLevelGain() const {
+  static const float trimDb[16] = {
+      -8.17f, -5.27f, -4.37f, 0.00f,  -6.14f, -6.66f, -7.16f, -7.14f,  // MKS-20
+      -2.76f, -2.37f, -1.75f, -0.79f, -5.29f, -2.86f, -0.10f, -3.39f}; // MK-80
+  if (!*levelPatches || activePatch < 0 || activePatch > 15)
+    return 1.0f;
+  return juce::Decibels::decibelsToGain(trimDb[activePatch]);
 }
 
 //==============================================================================
@@ -470,6 +497,8 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
   phaserDcR.Reset();
   volumeSmoothed.reset(sampleRate, 0.02);
   volumeSmoothed.setCurrentAndTargetValue(*volume);
+  levelSmoothed.reset(sampleRate, 0.02);
+  levelSmoothed.setCurrentAndTargetValue(patchLevelGain());
 
   juce::dsp::ProcessSpec spec;
   spec.sampleRate = sampleRate;
@@ -630,6 +659,17 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   auto sendToMcu = [this](const juce::MidiMessageMetadata &metadata) {
     const juce::uint8 *raw = metadata.data;
     int size = metadata.numBytes;
+    // MIDI program change: programs 0-15 select the 16 patches (higher
+    // numbers wrap), with the same fade as any patch change; of several in a
+    // row only the last is applied.
+    if (size >= 2 && (raw[0] & 0xF0) == 0xC0) {
+      const int patch = raw[1] % 16;
+      currentPatch = patch;
+      requestedPatch = patch;
+      changeSerial++;
+      programChangedByMidi = true;
+      return;
+    }
     mcu->sendMidiCmd(size > 0 ? raw[0] : 0, size > 1 ? raw[1] : 0,
                      size > 2 ? raw[2] : 0);
   };
@@ -805,8 +845,10 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
   const float scaling = 0.5f;
   volumeSmoothed.setTargetValue(*volume);  // smoothed over 20 ms
+  levelSmoothed.setTargetValue(patchLevelGain());
   for (int i = 0; i < buffer.getNumSamples(); i++) {
-    const float gain = volumeSmoothed.getNextValue() * scaling;
+    const float gain =
+        volumeSmoothed.getNextValue() * levelSmoothed.getNextValue() * scaling;
     channelDataL[i] = emu_resampled_sample_bufferL[i] * gain;
     channelDataR[i] = emu_resampled_sample_bufferR[i] * gain;
 
@@ -866,6 +908,7 @@ void RdPiano_juceAudioProcessor::getStateInformation(
   xml->setAttribute("efxEnabled", (bool)*efxEnabled);
   xml->setAttribute("efxPhaserRate", (float)*efxPhaserRate);
   xml->setAttribute("efxPhaserDepth", (float)*efxPhaserDepth);
+  xml->setAttribute("levelPatches", (bool)*levelPatches);
   copyXmlToBinary(*xml, destData);
 }
 
@@ -891,6 +934,7 @@ void RdPiano_juceAudioProcessor::setStateInformation(const void *data,
           (float)xmlState->getDoubleAttribute("efxPhaserRate", 0.4);
       *efxPhaserDepth =
           (float)xmlState->getDoubleAttribute("efxPhaserDepth", 0.8);
+      *levelPatches = (bool)xmlState->getBoolAttribute("levelPatches", false);
     }
   }
 

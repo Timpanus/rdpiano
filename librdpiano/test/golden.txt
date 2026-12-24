@@ -1,0 +1,20 @@
+# librdpiano/test/golden.cpp output hashes (FNV-1a 64)
+patch_00 6e8e66e5cee9ea01
+patch_01 ab4e9646e84c19cf
+patch_02 4969d44f82e68ccd
+patch_03 70e1107354038ef1
+patch_04 33399e4ebba7d792
+patch_05 857ffa2514a0b93b
+patch_06 fdc516c7a15a507f
+patch_07 9cde594dcb37c492
+patch_08 5650010641f7b153
+patch_09 bde364214177dc7e
+patch_10 fb2a101b6111ced2
+patch_11 e8d57103a424b94a
+patch_12 a4fbfc921a55c8ab
+patch_13 c0ed74dbbd260d67
+patch_14 580791fc820b3aa4
+patch_15 a228b2876c9eef96
+phaser_epiano1 9d711ab0563d7f35
+tune 7d88a0f4b9dac73e
+switch_held 44b8952db07b2d6f

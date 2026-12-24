@@ -853,6 +853,23 @@ static std::vector<Scenario> scenarios() {
         for (int k : {48, 60, 64, 67}) b.on(0.1, k, 100);
         ev(b, 0.8, 0xB0, 120, 0);
       });
+  add("sostenuto", "sostenuto catches a chord, other notes played over it, pedal up",
+      [ev](Builder &b) {
+        for (int k : {36, 43, 48}) b.note(0.1, 0.5, k, 90);
+        ev(b, 0.3, 0xB0, 66, 127);
+        for (int i = 0; i < 12; i++) b.note(0.7 + i * 0.08, 0.06, 60 + i, 80);
+        ev(b, 0.75, 0xB0, 64, 127);  // sustain over part of it
+        ev(b, 1.2, 0xB0, 64, 0);
+        ev(b, 1.8, 0xB0, 66, 0);
+      });
+  add("sostenuto_soft", "sostenuto + soft pedal, continuous controllers, CC121 reset",
+      [ev](Builder &b) {
+        b.note(0.1, 0.4, 50, 100);
+        for (int i = 0; i <= 20; i++) ev(b, 0.2 + i * 0.01, 0xB0, 66, (u8)(i * 6));
+        for (int i = 0; i <= 20; i++) ev(b, 0.2 + i * 0.01, 0xB0, 67, (u8)(i * 6));
+        for (int i = 0; i < 8; i++) b.note(0.6 + i * 0.05, 0.04, 62 + i, 70);
+        ev(b, 1.2, 0xB0, 121, 0);
+      });
   add("halfpedal", "chords under a continuous pedal sweeping 0..127..0",
       [ev](Builder &b) {
         for (int c = 0; c < 6; c++)
@@ -895,6 +912,7 @@ struct FuzzOpts {
   bool physical = true;  // no re-press of a key that is still down
   int lo = 21, hi = 108;  // 88-key range
   // --wild: all 128 keys, all 16 channels, note-off as note-on vel 0,
+  //   sostenuto and soft pedal,
   // overlapping same-key notes, continuous (half-)pedal sweeps, all-notes-off
   // / all-sound-off, MIDI program changes, ignored controllers/pitch bend.
   bool wild = false;
@@ -944,6 +962,9 @@ static std::vector<Ev> randomPlaying(std::mt19937 &rng, const FuzzOpts &o) {
         for (int k = 0; k <= steps; k++)
           b.evs.push_back({t + k * 0.004, 0xB0, 64,
                            (u8)(from + (to - from) * k / steps), u});
+      } else if (r < 0.11) {  // sostenuto (CC66) or soft pedal (CC67)
+        b.evs.push_back({t, 0xB0, (u8)(U(rng) < 0.5 ? 66 : 67),
+                         (u8)(U(rng) < 0.5 ? 0 : 127), b.unit++});
       }
     }
     if (o.hostEvents && U(rng) < 0.01) {
@@ -977,6 +998,10 @@ static std::vector<Ev> randomPlaying(std::mt19937 &rng, const FuzzOpts &o) {
     t += U(rng) * gapMax;
   }
   if (pedalDown) b.pedal(t + durMax, false, pedalUnit);
+  if (o.wild) {  // lift the sostenuto and soft pedals at the end, too
+    b.evs.push_back({t + durMax, 0xB0, 66, 0, b.unit++});
+    b.evs.push_back({t + durMax, 0xB0, 67, 0, b.unit++});
+  }
   return b.sorted();
 }
 
@@ -1090,7 +1115,10 @@ static void writeMidiFile(const char *path, const std::vector<Ev> &evs) {
     last = tick;
     trk.push_back(e.st);
     trk.push_back(e.d1);
-    trk.push_back(e.d2);
+    // program change and channel pressure have one data byte (a second one
+    // would throw the rest of the file out of step)
+    if ((e.st & 0xF0) != 0xC0 && (e.st & 0xF0) != 0xD0)
+      trk.push_back(e.d2);
   }
   vlq(960);
   trk.insert(trk.end(), {0xFF, 0x2F, 0x00});

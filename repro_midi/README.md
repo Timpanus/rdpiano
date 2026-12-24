@@ -205,6 +205,37 @@ it, and `plugin_host` warns if a patch or tune change is still pending at the
 end of a run. `plugin_host` also no longer counts DC as a hung note and
 reports it separately.
 
+## More from the instrument and other forks
+
+* **Sostenuto (CC66) and soft pedal (CC67).** The RD-1000 firmware the
+  plugin runs has both (commands 6F/60 and 7F/70, which its panel CPU sends
+  on state changes, like the sustain pedal); the plugin only passed the
+  sustain pedal on. Sostenuto marks the voices whose keys are down when it is
+  pressed; the soft pedal makes note-ons use the soft half of the patch's
+  velocity table (about 3.4 dB quieter). Both are sent only on state changes,
+  the soft pedal is re-sent after a program select (which clears it), and a
+  patch change replays sostenuto-held notes with the pedal re-applied to just
+  those. CC120 / CC121 release them. Found through afiorletta's
+  reverse-engineering notes, checked in our disassemblies.
+* **MIDI program change** selects the patch: programs 0-15 are the 16
+  patches (higher numbers wrap), with the same fade as any patch change; of a
+  burst only the last applies. Note that many MIDI files start with a program
+  change (General MIDI numbering), which now switches the patch.
+* **Automation of the plugin's own controls.** Buttons, the volume slider and
+  the dial (in its chorus / tremolo / phaser modes) now tell the host when a
+  move starts and ends, so touch / latch automation records them.
+* **Level Patches** (parameter, off by default): brings every patch down to
+  the loudness of the quietest (MKS-20 Harpsichord), with trims of 0 to
+  -8.2 dB measured as K-weighted loudness of a fixed phrase (chorus on and
+  off give the same differences: the chorus adds about 4.3 dB to every patch).
+  Attenuation only, so it never adds level.
+* **Sound-regression test** (`librdpiano/test/golden.cpp`, run in CI): fixed
+  MIDI through the emulator, chorus and phaser (19 cases: all patches, pedals,
+  tune, phaser, patch changes with replay); any change to the output changes a
+  hash in `librdpiano/test/golden.txt`. Same hashes from clang (-O0, -O2) and
+  MSVC. After an intended change: `golden --roms roms --update
+  librdpiano/test/golden.txt`.
+
 ## Tools
 
 `librdpiano/test/stuck_notes.cpp`: headless harness around the emulator core,
@@ -213,7 +244,7 @@ with white-box access to voices and firmware RAM.
 ```
 clang++ -O2 -std=c++17 -I librdpiano/include librdpiano/src/mcu.cpp ^
   librdpiano/src/sound_chip.cpp librdpiano/test/stuck_notes.cpp -o stuck_notes.exe
-stuck_notes list                         # built-in scenarios (27)
+stuck_notes list                         # built-in scenarios (29)
 stuck_notes all --roms roms [--patch N]  # run all of them
 stuck_notes midi repro_midi\retrig50.mid --roms roms
 stuck_notes fuzz --roms roms --dense --block 128 --runs 300
@@ -226,7 +257,8 @@ The default mode reproduces the original plugin's MIDI delivery (every event
 of a host block at the block's first sample); `--exact` delivers each event at
 its own sample, as the fixed plugin does. `--wild` adds all 128 keys, all 16
 channels, note-off as velocity-0 note-on, overlapping same-key notes,
-continuous pedal sweeps, CC120/CC123, program changes and ignored controllers.
+continuous pedal sweeps, sostenuto and soft pedal, CC120/CC123, program
+changes and ignored controllers.
 `--host-events` adds plugin resets, patch switches and master-tune changes in
 mid-performance (modelled on the plugin before patch and tune changes moved
 to the audio thread; `plugin_host --at` drives the current ones). Each run
@@ -251,9 +283,12 @@ Build it with `rdpiano_juce/Tests/build_plugin_host.bat`, then run
 means a hung note. `--out` renders the performance to a 24-bit file through
 the real plugin; `--lift-pedal` lifts the sustain pedal after the last note,
 for recordings that end with the pedal held (which otherwise rings on,
-correctly). `--at T program=N`, `--at T tune=V` and `--at T "Param Name=v"`
+correctly). `--ignore-program-change` drops the file's program changes (they select the
+patch). `--at T program=N`, `--at T tune=V` and `--at T "Param Name=v"`
 change the patch, master tune or a parameter at T seconds (repeatable). It
-also reports how many memory allocations happened inside `processBlock`.
+also reports how many memory allocations happened inside `processBlock`
+and the patch active at the end. `HOST_GESTURES=1` drives the editor's
+controls and counts the automation gestures a host would receive.
 
 `rdpiano_juce/Tests/transitions.py HOST OUTDIR` renders patch, tune, effect
 and volume changes through `plugin_host` and measures clicks, continuity and

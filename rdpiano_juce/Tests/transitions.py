@@ -100,7 +100,7 @@ def run(name, events, actions, extra=(), block=256):
     for t, a in actions:
         cmd += ['--at', str(t), a]
     r = subprocess.run(cmd, capture_output=True, text=True)
-    res = [l for l in r.stdout.splitlines() if l.startswith(('RESULT', 'alloc', 'WARN'))]
+    res = [l for l in r.stdout.splitlines() if l.startswith(('RESULT', 'alloc', 'WARN', 'active patch'))]
     x, sr = read_wav(wav)
     return x, sr, res
 
@@ -179,6 +179,30 @@ rows.append(('H phaser on, keys held, patch 0->3', res,
              'RMS 1.0-1.4 %.1f | 1.6-2.0 %.1f (silence here = switch never happened) dB' % (
                  rms(x, sr, 1.0, 1.4), rms(x, sr, 1.6, 2.0)),
              'click in fade-out/switch %.1f dB' % click(x, sr, 1.5 + lat, 1.0, 1.4, True)))
+
+# I: notes held by the sostenuto pedal through a patch change, then lifted
+ev = chord(0.1, 0.6) + [(0.4, [0xB0, 66, 127]), (3.0, [0xB0, 66, 0])]
+ev += [(0.8 + 0.1 * i, [0x90, 72 + i, 70]) for i in range(5)]
+ev += [(0.85 + 0.1 * i, [0x80, 72 + i, 0]) for i in range(5)]
+x, sr, res = run('I_sostenuto_patch', ev, [(1.5, 'program=6')])
+rows.append(('I sostenuto-held chord, patch 0->6 at 1.5 s, pedal up 3.0 s', res,
+             'RMS 1.0-1.4 %.1f | 1.7-2.9 %.1f (must sound) | 4.0-4.5 %.1f dB' % (
+                 rms(x, sr, 1.0, 1.4), rms(x, sr, 1.7, 2.9), rms(x, sr, 4.0, 4.5)),
+             'click at change %.1f dB' % click(x, sr, 1.5 + lat, 1.0, 1.4, True)))
+
+# J: MIDI program changes (3 = harpsichord, then a burst ending on 21 = 5)
+ev = chord(0.1, 3.0) + [(1.0, [0xC0, 3])] + [(2.0 + 0.002 * i, [0xC0, p]) for i, p in enumerate((9, 12, 21))]
+x, sr, res = run('J_midi_program', ev, [])
+rows.append(('J MIDI program change 3 at 1.0 s, burst 9/12/21 at 2.0 s (21 wraps to 5)', res,
+             'RMS 1.2-1.9 %.1f | 2.2-2.9 %.1f dB' % (rms(x, sr, 1.2, 1.9), rms(x, sr, 2.2, 2.9)), ''))
+
+# K: patch levelling (Piano 1 trim -8.17 dB)
+xs = []
+for lv in ('0', '1'):
+    x, sr, res = run('K_level' + lv, chord(0.1, 1.5), [], extra=['--set', 'Level Patches=' + lv])
+    xs.append(rms(x, sr, 0.2, 1.4))
+rows.append(('K Level Patches on Piano 1 (expected -8.17 dB)', res,
+             'off %.2f dB, on %.2f dB: difference %+.2f dB' % (xs[0], xs[1], xs[1] - xs[0]), ''))
 
 for name, res, a, b in rows:
     print(name)
