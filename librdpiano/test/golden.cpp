@@ -77,12 +77,25 @@ struct Sounds {
     for (int p = 0; p < 16; p++) {
       auto ic18 = loadRom(kSetFiles[kPatchSet[p]][3], 0x20000);
       params[p].resize(Mcu::PARAMS_IMAGE_SIZE);
-      Mcu::buildParamsImage(params[p].data(), ic18.data(), kPatchOffset[p]);
+      if (p >= 8)  // MK-80 firmware: the whole IC18 with its program table
+        Mcu::buildFullParamsImage(params[p].data(), ic18.data());
+      else
+        Mcu::buildParamsImage(params[p].data(), ic18.data(), kPatchOffset[p]);
       if (p == 0) ic[3] = ic18;
     }
     prog = loadRom("RD200_B.bin", 0x2000);
+    progMk80 = loadRom("MK80_B.bin", 0x4000);
   }
+  std::vector<u8> progMk80;
 };
+
+// As the plugin: MK-80 patches run on the MK-80 firmware, program 0x30 + n
+static bool mk80(int patch) { return patch >= 8; }
+static u8 selectByte(int patch) { return mk80(patch) ? (u8)(0x30 | (patch - 8)) : (u8)0x30; }
+
+// MK-80 tone settings (plugin parameters): brightness, punch, stretch,
+// tightness, body
+struct Tone { int bright = 0, punch = 8, stretch = 0, tight = 0, body = 0; };
 
 // One rendering: emulator + chorus / phaser at the emulator rate, hashed.
 struct Run {
@@ -95,18 +108,28 @@ struct Run {
   uint64_t hash = 1469598103934665603ULL;  // FNV-1a 64
   long frames = 0;
 
-  explicit Run(const Sounds &s, int startPatch) : snd(s) {
+  Tone tone;
+  explicit Run(const Sounds &s, int startPatch, Tone t = Tone()) : snd(s), tone(t) {
     mcu.reset(new Mcu(s.ic[0].data(), s.ic[1].data(), s.ic[2].data(), s.prog.data(), s.ic[3].data()));
+    mcu->loadFirmware(s.progMk80.data(), 0x4000);
     patch = startPatch;
+    mcu->selectFirmware(mk80(patch));
     mcu->useSounds(s.wave[kPatchSet[patch]].get(), s.params[patch].data());
     // RdPiano_juceAudioProcessor::mcuReset (tune 0)
     mcu->reset();
-    for (u8 b : {0x30, 0xE0, 0x00, 0x00}) mcu->commands_queue.push(b);
+    const u8 sel = selectByte(patch);
+    for (u8 b : {sel, (u8)0xE0, (u8)0x00, (u8)0x00}) mcu->commands_queue.push(b);
     for (int i = 0; i < 1024; i++) mcu->generate_next_sample();
-    mcu->commands_queue.push(0x31);
-    mcu->commands_queue.push(0x30);
+    mcu->commands_queue.push(sel ^ 1);
+    mcu->commands_queue.push(sel);
+    if (mk80(patch)) sendTone();
     chorus.reset();
     phaser.reset();
+  }
+  void sendTone() {
+    for (u8 b : {(u8)0x92, (u8)tone.bright, (u8)tone.punch, (u8)0x93, (u8)tone.stretch, (u8)0,
+                 (u8)0x94, (u8)tone.tight, (u8)tone.body})
+      mcu->commands_queue.push(b);
   }
   bool r32() const { return kPatchRate[patch] == 32000; }
   void mix(uint32_t v) {
@@ -158,23 +181,43 @@ struct Run {
   // output gains, not part of this path)
   void switchPatch(int p) {
     mcu->prepareReplay();
+    const bool reboot = mk80(p) != mcu->isMk80Firmware();
+    if (reboot) {  // the other firmware: boot it, keeping the key state
+      mcu->selectFirmware(mk80(p));
+      mcu->resetCpu();
+    }
     patch = p;
     mcu->useSounds(snd.wave[kPatchSet[p]].get(), snd.params[p].data());
-    mcu->commands_queue.push(0x31);
-    mcu->commands_queue.push(0x30);
+    const u8 sel = selectByte(p);
+    mcu->commands_queue.push(sel ^ 1);
+    mcu->commands_queue.push(sel);
+    if (reboot) {  // tune (0) and, on the MK-80 firmware, the tone settings
+      int wait = kPatchRate[patch] / 200;
+      frame();
+      mcu->commands_queue.push(sel);
+      for (int i = 0; i < wait; i++) frame();
+      for (u8 b : {0xE0, 0x00, 0x00}) mcu->commands_queue.push(b);
+      for (int i = 0; i < wait; i++) frame();
+      mcu->commands_queue.push(sel);
+      if (mk80(p)) {
+        for (int i = 0; i < wait; i++) frame();
+        sendTone();
+      }
+    }
     runUntilIdle();
     mcu->replayKeys();
   }
   void tune(int n) {  // n: 13-bit tune value, as tuneBytes() sends it
     mcu->prepareReplay();
     int wait = kPatchRate[patch] / 200;
-    mcu->commands_queue.push(0x30);
+    const u8 sel = selectByte(patch);
+    mcu->commands_queue.push(sel);
     for (int i = 0; i < wait; i++) frame();
     mcu->commands_queue.push(0xE0);
     mcu->commands_queue.push((u8)((n >> 7) & 0x7f));
     mcu->commands_queue.push((u8)(n & 0x7f));
     for (int i = 0; i < wait; i++) frame();
-    mcu->commands_queue.push(0x30);
+    mcu->commands_queue.push(sel);
     runUntilIdle();
     mcu->replayKeys();
   }
@@ -283,6 +326,29 @@ int main(int argc, char **argv) {
     r.cc(66, 0);
     r.run(0.6);
     add("switch_held", r);
+  }
+  {
+    // MK-80 tone settings and stretch tuning, changed while playing
+    Tone t;
+    t.bright = 24; t.punch = 20; t.stretch = 1; t.tight = 16; t.body = 12;
+    auto rp = std::make_unique<Run>(snd, 12, t);  // A. Piano 1
+    Run &r = *rp;
+    phrase(r);
+    r.tone.stretch = 2; r.tone.punch = 0; r.tone.tight = 32;
+    r.sendTone();
+    phrase(r);
+    add("mk80_tone", r);
+  }
+  {
+    // MK-80 firmware on the MK-80 patches played as the RD-1000 firmware
+    // used to: guards the 16 KB ROM, the timer interrupt and the handshake
+    auto rp = std::make_unique<Run>(snd, 10);
+    Run &r = *rp;
+    for (int k : {30, 45, 52, 61, 70, 82, 94}) r.on(k, 30 + k);
+    r.run(0.5);
+    for (int k : {30, 45, 52, 61, 70, 82, 94}) r.off(k);
+    r.run(1.0);
+    add("mk80_release", r);
   }
 
   FILE *out = updatePath.empty() ? nullptr : fopen(updatePath.c_str(), "w");

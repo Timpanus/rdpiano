@@ -18,6 +18,7 @@
       <FILE id="f6dYrj" name="MK80_IC6.bin" compile="0" resource="1" file="../roms/MK80_IC6.bin"/>
       <FILE id="YMCaUe" name="MK80_IC7.bin" compile="0" resource="1" file="../roms/MK80_IC7.bin"/>
       <FILE id="Y976hj" name="MK80_IC18.bin" compile="0" resource="1" file="../roms/MK80_IC18.bin"/>
+      <FILE id="Mk80Bf" name="MK80_B.bin" compile="0" resource="1" file="../roms/MK80_B.bin"/>
       <FILE id="Dq0nUS" name="mks20_cpub_1.0.bin" compile="0" resource="1"
             file="../roms/mks20_cpub_1.0.bin"/>
       <FILE id="Ai4iwG" name="mks20_15179736.BIN" compile="0" resource="1"

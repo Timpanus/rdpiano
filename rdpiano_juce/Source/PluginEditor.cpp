@@ -165,6 +165,7 @@ void RdPiano_juceAudioProcessorEditor::buttonClicked(juce::Button *button) {
   // bool prevEfxPhaserOnOffMode = efxPhaserOnOffMode;
   bool prevEfxPhaserDepthMode = efxPhaserDepthMode;
   bool prevEfxPhaserRateMode = efxPhaserRateMode;
+  const int prevMk80Page = mk80Page;
   // bool prevEfxReverbOnOffMode = efxReverbOnOffMode;
   // // bool prevEfxReverbTypeMode = efxReverbTypeMode;
   // // bool prevEfxReverbBalanceMode = efxReverbBalanceMode;
@@ -177,13 +178,18 @@ void RdPiano_juceAudioProcessorEditor::buttonClicked(juce::Button *button) {
   // efxPhaserOnOffMode = false;
   efxPhaserRateMode = false;
   efxPhaserDepthMode = false;
+  mk80Page = 0;
   // efxReverbOnOffMode = false;
   // efxReverbTypeMode = false;
   // efxReverbBalanceMode = false;
   if (button == &buttonMks20) {
     audioProcessor.setCurrentProgram(0);
   } else if (button == &buttonMk80) {
-    audioProcessor.setCurrentProgram(8);
+    if (audioProcessor.currentPatch >= 8)
+      mk80Page = (prevMk80Page + 1) % 6;  // tone settings, then back
+    else
+      audioProcessor.setCurrentProgram(8);
+    updateValues();
   } else if (button == &button1) {
     audioProcessor.setCurrentProgram(
         0 + (audioProcessor.currentPatch >= 8 ? 8 : 0));
@@ -282,6 +288,15 @@ void RdPiano_juceAudioProcessorEditor::sliderValueChanged(
       setFromUi(audioProcessor.efxPhaserDepth,
                 (float)juce::jmin(juce::jmax(alphaDial.getValue(), 0.0), 1.0));
       updateValues();
+    } else if (mk80Page == 5) {
+      setFromUi(audioProcessor.mk80Stretch,
+                juce::jlimit(0, 2, (int)std::lround((alphaDial.getValue() + 1.0))));
+      updateValues();
+    } else if (mk80Page > 0) {
+      auto *param = (juce::AudioParameterInt *)mk80PageParameter();
+      setFromUi(param,
+                juce::jlimit(0, 32, (int)std::lround((alphaDial.getValue() + 1.0) * 16.0)));
+      updateValues();
     } else {
       audioProcessor.setCurrentProgram((alphaDial.getValue() + 1) * 8);
     }
@@ -300,7 +315,19 @@ RdPiano_juceAudioProcessorEditor::dialParameter() const {
   if (tremoloDepthMode) return audioProcessor.tremoloDepth;
   if (efxPhaserRateMode) return audioProcessor.efxPhaserRate;
   if (efxPhaserDepthMode) return audioProcessor.efxPhaserDepth;
-  return nullptr;
+  return mk80PageParameter();
+}
+
+juce::AudioProcessorParameter *
+RdPiano_juceAudioProcessorEditor::mk80PageParameter() const {
+  switch (mk80Page) {
+  case 1: return audioProcessor.mk80Punch;
+  case 2: return audioProcessor.mk80Tightness;
+  case 3: return audioProcessor.mk80Body;
+  case 4: return audioProcessor.mk80Brightness;
+  case 5: return audioProcessor.mk80Stretch;
+  default: return nullptr;
+  }
 }
 
 void RdPiano_juceAudioProcessorEditor::sliderDragStarted(juce::Slider *slider) {
@@ -340,13 +367,14 @@ const char *displayPatchNames[] = {
     "MK-80            Clavi            ", "MK-80            Vibraphone       "};
 
 void RdPiano_juceAudioProcessorEditor::updateValues() {
+  if (audioProcessor.currentPatch < 8)
+    mk80Page = 0;  // e.g. an MKS-20 patch chosen by MIDI or the host
   bool alternativeMode = tuneMode || chorusRateMode || chorusDepthMode ||
-                         tremoloRateMode || tremoloDepthMode;
+                         tremoloRateMode || tremoloDepthMode || mk80Page > 0;
 
   buttonMks20.enabled = !alternativeMode && audioProcessor.currentPatch < 8;
-  buttonMk80.enabled = !alternativeMode && audioProcessor.currentPatch >= 8;
-  buttonMks20.enabled = !alternativeMode && audioProcessor.currentPatch < 8;
-  buttonMk80.enabled = !alternativeMode && audioProcessor.currentPatch >= 8;
+  buttonMk80.enabled = (!alternativeMode || mk80Page > 0) &&
+                       audioProcessor.currentPatch >= 8;
 
   button1.enabled = !alternativeMode && audioProcessor.currentPatch % 8 == 0;
   button2.enabled = !alternativeMode && audioProcessor.currentPatch % 8 == 1;
@@ -435,6 +463,22 @@ void RdPiano_juceAudioProcessorEditor::updateValues() {
     paramString = paramString.replaceSection(17 + 1 + value, 1, "\xff");
     lcd.setText(paramString);
     alphaDial.setValue((value / 14.0) * 2.0 - 1.0, juce::dontSendNotification);
+  } else if (mk80Page == 5) {
+    const int value = audioProcessor.mk80Stretch->getIndex();
+    lcd.setText(juce::String("STRETCH TUNING   ") +
+                (value == 0 ? "OFF              " : value == 1 ? "1                " : "2                "));
+    alphaDial.setValue(value - 1.0, juce::dontSendNotification);
+  } else if (mk80Page > 0) {
+    static const char *names[] = {"PUNCH", "TIGHTNESS", "BODY", "BRIGHTNESS"};
+    const int value = *(juce::AudioParameterInt *)mk80PageParameter();
+    juce::String line1 = juce::String(names[mk80Page - 1]);
+    juce::String number(value);
+    line1 = line1.paddedRight(' ', 17 - number.length()) + number;
+    // 15-step bar like the other settings, for 0-32
+    juce::String bar = " _______________ ";
+    bar = bar.replaceSection(1 + (int)std::lround(value * 14 / 32.0), 1, "\xff");
+    lcd.setText(line1 + bar);
+    alphaDial.setValue(value / 16.0 - 1.0, juce::dontSendNotification);
   } else {
     lcd.setText(displayPatchNames[audioProcessor.currentPatch]);
     alphaDial.setValue(audioProcessor.currentPatch / 16.0 * 2.0 - 1,

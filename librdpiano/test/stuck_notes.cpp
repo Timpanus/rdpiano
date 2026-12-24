@@ -110,8 +110,18 @@ struct Roms {
     sets[2] = {L("MK80_IC5.bin"), L("MK80_IC6.bin"), L("MK80_IC7.bin"),
                L("MK80_IC18.bin")};
     prog = loadRom("RD200_B.bin", 0x2000);
+#ifndef ORIG_CORE
+    progMk80 = loadRom("MK80_B.bin", 0x4000);
+    mk80Params.resize(Mcu::PARAMS_IMAGE_SIZE);
+    Mcu::buildFullParamsImage(mk80Params.data(), sets[2].ic18.data());
+#endif
   }
+  // As the plugin: MK-80 patches run on the MK-80 firmware with the whole
+  // IC18 (program 0x30 + n)
+  std::vector<u8> progMk80, mk80Params;
 };
+static bool usesMk80(int patch) { return patch >= 8; }
+static u8 selectByte(int patch) { return usesMk80(patch) ? (u8)(0x30 | (patch - 8)) : (u8)0x30; }
 
 // Patch tables from rdpiano_juce/Source/PluginProcessor.cpp
 static const int kPatchRomSet[16] = {0, 0, 0, 1, 1, 1, 1, 1,
@@ -186,6 +196,7 @@ struct Sim {
                   r.ic18.data());
 #ifndef ORIG_CORE  // -DORIG_CORE: build against the unfixed upstream core
     mcu->cycle_accurate = g_cycles;
+    mcu->loadFirmware(r.progMk80.data(), 0x4000);
 #endif
     pluginReset();  // constructor
     pluginReset();  // prepareToPlay
@@ -203,29 +214,71 @@ struct Sim {
   }
 
   // RdPiano_juceAudioProcessor::mcuReset (constructor and prepareToPlay)
+  bool mk80fw() const {
+#ifndef ORIG_CORE
+    return mcu->isMk80Firmware();
+#else
+    return false;
+#endif
+  }
   void pluginReset() {
     u8 msb, lsb;
     tuneBytes(msb, lsb);
+#ifndef ORIG_CORE
+    mcu->selectFirmware(usesMk80(patch));
+#endif
     mcu->reset();
-    mcu->commands_queue.push(0x30);
+    const u8 sel = mk80fw() ? selectByte(patch) : 0x30;
+    mcu->commands_queue.push(sel);
     mcu->commands_queue.push(0xE0);
     mcu->commands_queue.push(msb);
     mcu->commands_queue.push(lsb);
     for (int i = 0; i < 1024; i++) mcu->generate_next_sample();
-    mcu->commands_queue.push(0x31);
-    mcu->commands_queue.push(0x30);
+    mcu->commands_queue.push(sel ^ 1);
+    mcu->commands_queue.push(sel);
+    if (mk80fw())  // the plugin's MK-80 tone defaults
+      for (u8 b : {0x92, 0x00, 0x08, 0x93, 0x00, 0x00, 0x94, 0x00, 0x00})
+        mcu->commands_queue.push(b);
   }
 
   // RdPiano_juceAudioProcessor::setCurrentProgram
   void setProgram(int index) {
     index &= 15;
     const RomSet &rs = roms.sets[kPatchRomSet[index]];
+#ifndef ORIG_CORE
+    // the other firmware: boot it, keeping the key state for the replay
+    const bool reboot = usesMk80(index) != mcu->isMk80Firmware();
+    if (reboot) {
+      mcu->prepareReplay();
+      mcu->selectFirmware(usesMk80(index));
+      mcu->resetCpu();
+    }
+#endif
     mcu->loadSounds(rs.ic5.data(), rs.ic6.data(), rs.ic7.data(),
                     rs.ic18.data(), kPatchOffset[index]);
+#ifndef ORIG_CORE
+    if (usesMk80(index)) mcu->useSounds(nullptr, roms.mk80Params.data());
+#endif
     patch = index;
-    mcu->commands_queue.push(0x31);
-    mcu->commands_queue.push(0x30);
+    const u8 sel = mk80fw() ? selectByte(index) : 0x30;
+    mcu->commands_queue.push(sel ^ 1);
+    mcu->commands_queue.push(sel);
     srcRate = kPatchRate[index];
+#ifndef ORIG_CORE
+    if (reboot) {  // tune and tone settings, then replay the keys
+      u8 msb, lsb;
+      tuneBytes(msb, lsb);
+      for (int i = 0; i < 100; i++) mcu->generate_next_sample();
+      for (u8 b : {sel, (u8)0xE0, msb, lsb}) mcu->commands_queue.push(b);
+      for (int i = 0; i < 100; i++) mcu->generate_next_sample();
+      mcu->commands_queue.push(sel);
+      if (mk80fw())
+        for (u8 b : {0x92, 0x00, 0x08, 0x93, 0x00, 0x00, 0x94, 0x00, 0x00})
+          mcu->commands_queue.push(b);
+      for (int i = 0; i < 20000 && mcu->commandsPending(); i++) mcu->generate_next_sample();
+      mcu->replayKeys();
+    }
+#endif
   }
 
   // RdPiano_juceAudioProcessor::setMasterTune (runs the MCU on the caller's
@@ -234,13 +287,14 @@ struct Sim {
     masterTune = tune;
     u8 msb, lsb;
     tuneBytes(msb, lsb);
-    mcu->commands_queue.push(0x30);
+    const u8 sel = mk80fw() ? selectByte(patch) : 0x30;
+    mcu->commands_queue.push(sel);
     for (int i = 0; i < 100; i++) mcu->generate_next_sample();
     mcu->commands_queue.push(0xE0);
     mcu->commands_queue.push(msb);
     mcu->commands_queue.push(lsb);
     for (int i = 0; i < 100; i++) mcu->generate_next_sample();
-    mcu->commands_queue.push(0x30);
+    mcu->commands_queue.push(sel);
   }
 
   // --dedupe-pedal: pass only sustain-pedal state changes to the MCU
@@ -372,7 +426,9 @@ struct Sim {
       if (cycleMode && mcu->m_icount <= 0) break;
       u16 pc = (u16)mcu->m_pc.d;
       mcu->execute_run();
-      u16 ppc = (u16)mcu->m_ppc.d;  // instruction just executed
+      // instruction just executed (the hooks below are RD-200 firmware
+      // addresses: off on the MK-80 firmware)
+      u16 ppc = mk80fw() ? 0 : (u16)mcu->m_ppc.d;
       if (timingLog && ppc == 0xE957)  // first attack envelope write of a note-on
         fprintf(timingLog, "attack %.7f\n", simT);
       if (ppc == 0xE121 && timingLog)  // command interrupt taken
@@ -579,8 +635,11 @@ static Result evaluate(Sim &s) {
   for (int v = 0; v < 16; v++) {
     if (s.voiceLevel(v) >= g_hungLevel) {
       r.hungVoices.push_back(v);
-      r.hungKeys.push_back(s.ram(0x30 + v));
+      r.hungKeys.push_back(s.mk80fw() ? s.ram(0x20 + v) + 15 : s.ram(0x30 + v));
     }
+    // The flag checks read the RD-200 firmware's voice table (the MK-80
+    // firmware keeps other flags there): its voices are judged by level only
+    if (s.mk80fw()) continue;
     // key-down flag left set: stuck whatever the envelope does; pedal flags:
     // only if the voice is not simply finishing its release
     u8 flg = s.ram(0x50 + v);

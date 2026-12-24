@@ -230,11 +230,62 @@ reports it separately.
   off give the same differences: the chorus adds about 4.3 dB to every patch).
   Attenuation only, so it never adds level.
 * **Sound-regression test** (`librdpiano/test/golden.cpp`, run in CI): fixed
-  MIDI through the emulator, chorus and phaser (19 cases: all patches, pedals,
-  tune, phaser, patch changes with replay); any change to the output changes a
-  hash in `librdpiano/test/golden.txt`. Same hashes from clang (-O0, -O2) and
+  MIDI through the emulator, chorus and phaser (21 cases: all patches, pedals,
+  tune, phaser, patch changes with replay, MK-80 firmware and tone settings);
+  any change to the output changes a hash in `librdpiano/test/golden.txt`. Same hashes from clang (-O0, -O2) and
   MSVC. After an intended change: `golden --roms roms --update
   librdpiano/test/golden.txt`.
+
+## MK-80 patches on the MK-80's own firmware
+
+The plugin used to play the eight MK-80 patches through the RD-1000's CPU-B
+firmware. They now run on the MK-80's own CPU-B firmware (`roms/MK80_B.bin`,
+16 KB), which adds the instrument's tone controls.
+
+* **Emulator.** The 16 KB ROM sits at C000 (the 8 KB ones at E000). Its
+  command handler is the RD-200's, moved (the CPU-A bus is read at C2D3 /
+  C306 / C310), and it uses the HD6301's output-compare timer interrupt
+  (vector FFF4, about 750 Hz) for auto-release, auto bend and an envelope
+  tick, so the free-running counter, OCR and OCF are now emulated (only for
+  this firmware: the RD-1000 path and its golden hashes are unchanged). `Mcu`
+  holds both firmwares; switching between an RD-1000 and an MK-80 patch boots
+  the other one inside the usual silent patch transition and replays the held
+  keys. The MK-80 firmware gets the whole IC18 ROM with its own program table
+  (select 0x30 + program): its tone shaping, stretch and release rules depend
+  on the program number. The table matches the plugin's eight offsets.
+* **Same sound by default.** With its power-on settings the MK-80 firmware
+  sounds like the RD-1000 firmware on these patches (level and decay within
+  0.1 dB). Master tune scales the same.
+* **Tone controls** (host parameters, 0-32 as on the instrument's panel; on
+  the panel: press MK-80 again on an MK-80 patch to step through them, turn
+  the dial). What each does, from the disassembly and measurements:
+  * *Punch* (default 8, the firmware's power-on value): added to the release
+    rate of all ten partials when a key is released or struck again, so it
+    sets how fast the damper cuts the note. Each +8 roughly doubles the
+    release speed: on Classic C4, 80 ms after release the note is 10 dB down
+    at 0, 18 dB at 8, 35 dB at 16 and gone at 32. It does not touch the
+    attack or the dynamics (no compression or expansion): it makes repeated
+    and staccato notes crisper.
+  * *Tightness*, *Body*, *Brightness* (default 0): raise the envelope levels
+    of the bass, middle and treble partials, weighted per patch, note and
+    partial by tables in the ROM (Tightness 32: about +4 to +12 dB, louder
+    and longer; Body: fuller low harmonics; Brightness: a small lift of the
+    treble attack). The firmware treats them as signed, but negative values
+    behave erratically, so the panel's 0-32 is used.
+  * *Stretch* (Off, 1, 2): the firmware's stretch tunings (its modes 2 and 3
+    are the same). Setting 1 on Classic: bass about 6 cents flat, top 3 cents
+    sharp; 2: bass about 18 cents flat.
+* **Not available on MK-80 patches.** The soft pedal (the MK-80 firmware has
+  no soft-pedal command; sending one would crash it) and notes outside the
+  88 keys A0-C8 (its note tables stop there; keys beyond corrupt voices, so
+  they are counted but not sent, and still play after switching to an
+  RD-1000 patch).
+* **Unknowns.** The MK-80's panel CPU (CPU-A) ROM is not available, so how
+  it scales the panel values and the factory settings per patch are not
+  known: the defaults here are the CPU-B firmware's power-on values. The
+  firmware's auto bend (attack pitch slide), velocity curves and pitch-bend
+  handling are not exposed yet. Annotated disassembly: afiorletta/rdpiano
+  branch `static`, `re_stuff/claude_rom/MK80_B.asm` (by the upstream author).
 
 ## Tools
 
