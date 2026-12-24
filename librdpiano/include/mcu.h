@@ -36,13 +36,39 @@ public:
   std::queue<u8> commands_queue;
 
 	s32 generate_next_sample(bool sampleRate32 = false);
+	// Run the CPU for one sample period: the real cycle budget of the 2 MHz
+	// HD63701 (100 cycles at 20 kHz, 62.5 at 32 kHz) when cycle_accurate is
+	// set, otherwise a fixed number of instructions (the original behaviour).
+	void run_sample_period(bool sampleRate32);
+	bool cycle_accurate = false;
 	bool current_sample_rate = false;
 
 	void sendMidiCmd(u8 cmd, u8 data1, u8 data2);
+	// Release every key still held (used for All Notes Off / All Sound Off).
+	void releaseAllKeys();
 	void loadSounds(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_paramsrom, size_t from_addr);
 	void reset();
 
 private:
+  // MIDI-side key state. On the real instrument CPU-A sits between MIDI and
+  // CPU-B; CPU-B's firmware assumes a key is never struck again while down.
+  // Number of note-ons not yet matched by a note-off, per key.
+  u8 key_count[128] = {0};
+  // Sustain pedal: state from MIDI, and the state last sent to CPU-B (-1 =
+  // unknown). Only changes are sent: CPU-B's pedal handlers move voices
+  // between its allocation queues, and a burst of identical commands (from a
+  // continuous pedal) desynchronises them, so new notes then steal voices
+  // that are still sounding while other voices are free.
+  bool sustain_down = false;
+  int sustain_sent = 0;
+
+  // CPU-A/CPU-B handshake: a new command may only be strobed in when CPU-B
+  // is not already running its command handler (hdlr_TMR_IC). CPU-B's
+  // handler uses global state and briefly re-enables interrupts while it
+  // steals a voice, so a nested command corrupts that state.
+  bool m_in_cmd = false;
+  u16 m_cmd_sp = 0;  // stack pointer before the command interrupt was taken
+
   // Board specific
   u8 read_byte(u16 addr);
   void write_byte(u16 addr, u8 data);
@@ -85,6 +111,7 @@ private:
   void tcsr_w(u8 data);
 
   int m_icount = 0;
+  bool m_half_cycle = false;  // alternates 62/63 cycles in 32 kHz mode
 
   static const u8 flags8i[256];
 	static const u8 flags8d[256];
