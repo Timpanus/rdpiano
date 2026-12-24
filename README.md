@@ -16,7 +16,7 @@ This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs an
 - **MK-80 patches run on the MK-80's own firmware**, with its Punch, Tightness, Body, Brightness and Stretch controls.
 - **Tests:** a stuck-note harness, and a sound-regression test that runs in CI.
 
-Details are in [repro_midi/README.md](repro_midi/README.md). The download links below are for the original project's builds, which don't include these changes.
+Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis works, derived from the firmware and ROMs: [docs/sa_synthesis.md](docs/sa_synthesis.md). The download links below are for the original project's builds, which don't include these changes.
 
 # IMPORTANT NOTE
 

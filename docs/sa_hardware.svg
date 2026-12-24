@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 476" font-family="Helvetica, Arial, sans-serif" font-size="11.5">
+<rect width="760" height="476" fill="#ffffff"/>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8a8a8a"/></marker></defs>
+<text x="24" y="32" font-size="15" font-weight="600" fill="#1a1a1a">The firmware turns tables into register writes; the chip just sums 160 parts</text>
+<rect x="24" y="60" width="136" height="96" rx="8" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="40" y="84" font-size="13" font-weight="600" fill="#1a1a1a">CPU-A</text>
+<text x="40" y="104" fill="#1a1a1a">panel and MIDI</text>
+<text x="40" y="120" fill="#1a1a1a">keys, velocity,</text>
+<text x="40" y="136" fill="#1a1a1a">pedals, tune</text>
+<rect x="232" y="60" width="200" height="96" rx="8" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="248" y="84" font-size="13" font-weight="600" fill="#1a1a1a">CPU-B firmware</text>
+<text x="248" y="104" fill="#1a1a1a">note-on: table lookup</text>
+<text x="248" y="120" fill="#1a1a1a">per-velocity envelope blend</text>
+<text x="248" y="136" fill="#1a1a1a">steps envelopes on IRQ</text>
+<rect x="544" y="60" width="192" height="96" rx="8" fill="#2b6cb0" fill-opacity="0.10" stroke="#2b6cb0" stroke-width="2"/>
+<text x="560" y="84" font-size="13" font-weight="600" fill="#1a1a1a">SA chip</text>
+<text x="560" y="104" fill="#1a1a1a">16 voices × 10 parts</text>
+<text x="560" y="120" fill="#1a1a1a">sums all 160 parts</text>
+<text x="560" y="136" fill="#1a1a1a">no filters, no FM</text>
+<rect x="232" y="204" width="200" height="96" rx="8" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="248" y="228" font-size="13" font-weight="600" fill="#1a1a1a">IC18 parameter ROM</text>
+<text x="248" y="248" fill="#1a1a1a">velocity table</text>
+<text x="248" y="264" fill="#1a1a1a">99 pitch rows, 19–25 zones</text>
+<text x="248" y="280" fill="#1a1a1a">envelope chains</text>
+<rect x="544" y="204" width="192" height="96" rx="8" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="560" y="228" font-size="13" font-weight="600" fill="#1a1a1a">Wave ROM (IC5–IC7)</text>
+<text x="560" y="248" fill="#1a1a1a">64 blocks × 2048 samples</text>
+<text x="560" y="264" fill="#1a1a1a">log magnitude + delta</text>
+<text x="560" y="280" fill="#1a1a1a">block 00 is a sine</text>
+<path d="M160 108H230" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<path d="M432 94H542" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<path d="M544 126H434" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<path d="M332 204V158" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<path d="M640 204V158" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<path d="M736 108H750V346H738" fill="none" stroke="#8a8a8a" stroke-width="1.25" stroke-dasharray="4 4" marker-end="url(#a)"/>
+<text x="195" y="100" text-anchor="middle" fill="#555555">commands</text>
+<text x="488" y="86" text-anchor="middle" fill="#555555">register writes</text>
+<text x="488" y="144" text-anchor="middle" fill="#555555">segment-end IRQ</text>
+<text x="340" y="182" text-anchor="start" fill="#555555">rows per key</text>
+<text x="648" y="182" text-anchor="start" fill="#555555">samples</text>
+<rect x="24" y="336" width="712" height="120" rx="8" fill="#f2f2f2" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="40" y="360" font-size="13" font-weight="600" fill="#1a1a1a">Inside every part, every sample</text>
+<rect x="40" y="386" width="124" height="64" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="52" y="410" font-size="13" font-weight="600" fill="#1a1a1a">Pitch (log)</text>
+<text x="52" y="430" fill="#555555">4096 steps/oct</text>
+<path d="M164 418H177" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<rect x="179" y="386" width="124" height="64" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="191" y="410" font-size="13" font-weight="600" fill="#1a1a1a">Phase + loop</text>
+<text x="191" y="430" fill="#555555">block, L × 128</text>
+<path d="M303 418H316" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<rect x="318" y="386" width="124" height="64" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="330" y="410" font-size="13" font-weight="600" fill="#1a1a1a">Sample, delta</text>
+<text x="330" y="430" fill="#555555">interpolated</text>
+<path d="M442 418H455" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<rect x="457" y="386" width="124" height="64" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="469" y="410" font-size="13" font-weight="600" fill="#1a1a1a">+ envelope</text>
+<text x="469" y="430" fill="#555555">log-domain add</text>
+<path d="M581 418H594" fill="none" stroke="#8a8a8a" stroke-width="1.25" marker-end="url(#a)"/>
+<rect x="596" y="386" width="124" height="64" rx="8" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.25"/>
+<text x="608" y="410" font-size="13" font-weight="600" fill="#1a1a1a">exp, then sum</text>
+<text x="608" y="430" fill="#555555">into the mix</text>
+</svg>
