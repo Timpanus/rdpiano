@@ -336,7 +336,7 @@ void RdPiano_juceAudioProcessorEditor::updateValues() {
   if (tuneMode) {
     juce::String tuningString =
         "TUNING           " +
-        juce::String(442.0 + audioProcessor.masterTune / 32767.0 * 3.85, 1) +
+        juce::String(RdPiano_juceAudioProcessor::tuneHz(audioProcessor.masterTune), 1) +
         "Hz          ";
     lcd.setText(tuningString);
     alphaDial.setValue(audioProcessor.masterTune / 32767.0,

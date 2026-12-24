@@ -2,8 +2,8 @@
 #define MCU_H
 
 #include <stdio.h>
-#include <queue>
 
+#include "command_queue.h"
 #include "mame_utils.h"
 #include "sound_chip.h"
 
@@ -33,7 +33,7 @@ public:
   void execute_set_input(int irqline, int state);
   void execute_run();
 
-  std::queue<u8> commands_queue;
+  CommandQueue commands_queue;
 
 	s32 generate_next_sample(bool sampleRate32 = false);
 	// Run the CPU for one sample period: the real cycle budget of the 2 MHz
@@ -49,11 +49,36 @@ public:
 	void loadSounds(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_paramsrom, size_t from_addr);
 	void reset();
 
+	// Patch switching without decoding on the audio thread: build the params
+	// ROM image of a patch (PARAMS_IMAGE_SIZE bytes) and decode its wave ROM
+	// ahead of time, then point the emulator at them with useSounds(), which
+	// only swaps pointers. The data must outlive its use.
+	static constexpr size_t PARAMS_IMAGE_SIZE = 0x20000;
+	static void buildParamsImage(u8 *out, const u8 *temp_paramsrom, size_t from_addr);
+	void useSounds(const SoundChip::WaveRom *wave, const u8 *paramsImage);
+
+	// True while CPU-B still has commands to take in or is handling one.
+	bool commandsPending() const { return !commands_queue.empty() || m_in_cmd; }
+
+	// A program select makes CPU-B drop every voice. prepareReplay(), called
+	// just before one, notes which keys are still audible (down, or held by
+	// the pedal) and the velocity whose attack matches the level each has
+	// decayed to; replayKeys(), once the select has been taken in, strikes
+	// them again. Notes struck in between are replayed at their velocity.
+	void prepareReplay();
+	void replayKeys();
+
 private:
   // MIDI-side key state. On the real instrument CPU-A sits between MIDI and
   // CPU-B; CPU-B's firmware assumes a key is never struck again while down.
   // Number of note-ons not yet matched by a note-off, per key.
   u8 key_count[128] = {0};
+  bool key_sustained[128] = {0};  // released while the pedal was down
+  u8 replay_vel[128] = {0};       // see prepareReplay (0 = do not replay)
+  u8 strike_vel[128] = {0};       // velocity of the last real note-on
+  u32 replay_frame[128] = {0};    // frame_count when last replayed
+  bool replayed[128] = {0};       // replayed since its last real note-on
+  u32 frame_count = 0;            // samples generated
   // Sustain pedal: state from MIDI, and the state last sent to CPU-B (-1 =
   // unknown). Only changes are sent: CPU-B's pedal handlers move voices
   // between its allocation queues, and a burst of identical commands (from a
@@ -77,8 +102,8 @@ private:
 
   u8 latch_val = 0x00;
   u8 program_rom[0x2000];
-  u8 params_rom[0x20000];
-  u8 params_rom_tmp[0x20000];
+  u8 params_rom[0x20000];        // image built by loadSounds()
+  const u8 *params = params_rom;  // image in use (see useSounds)
   u8 ram[0x10000] = {0};
 
   // Generic CPU

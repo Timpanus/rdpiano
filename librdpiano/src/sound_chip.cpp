@@ -303,10 +303,10 @@ s32 SoundChip::update()
 
             // IC8
             {
-                uint32_t waverom_pa = samples_exp[waverom_addr];
-                uint32_t waverom_pb = samples_delta[waverom_addr];
-                bool sign_pa = samples_exp_sign[waverom_addr];
-                bool sign_pb = samples_delta_sign[waverom_addr];
+                uint32_t waverom_pa = wave->samples_exp[waverom_addr];
+                uint32_t waverom_pb = wave->samples_delta[waverom_addr];
+                bool sign_pa = wave->samples_exp_sign[waverom_addr];
+                bool sign_pb = wave->samples_delta_sign[waverom_addr];
                 waverom_pa |= ag3_sel_sample_type ? 1 : 0;
                 waverom_pb |= ag3_sel_sample_type ? 0 : 1;
 
@@ -361,6 +361,14 @@ s32 SoundChip::update()
 
 void SoundChip::load_samples(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7)
 {
+    if (!own_wave)
+        own_wave.reset(new WaveRom());
+    decode_wave_rom(*own_wave, temp_ic5, temp_ic6, temp_ic7);
+    wave = own_wave.get();
+}
+
+void SoundChip::decode_wave_rom(WaveRom &out, const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7)
+{
     // 3 x 128 KB: on the heap, not the stack (host threads that call
     // setCurrentProgram/setStateInformation may have small stacks)
     std::vector<u8> ic5(0x20000), ic6(0x20000), ic7(0x20000);
@@ -414,8 +422,8 @@ void SoundChip::load_samples(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *t
             ((~ic6[descrambled_i] >> 7) & 1) << 0
         );
         bool exp_sign = (~ic7[descrambled_i] >> 3) & 1;
-        samples_exp[i] = exp_sample;
-        samples_exp_sign[i] = exp_sign;
+        out.samples_exp[i] = exp_sample;
+        out.samples_exp_sign[i] = exp_sign;
 
         uint16_t delta_sample = (
             ((~ic7[descrambled_i] >> 6) & 1) << 8 |
@@ -429,7 +437,7 @@ void SoundChip::load_samples(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *t
             ((~ic6[descrambled_i] >> 7) & 1) << 0
         );
         bool delta_sign = (ic6[descrambled_i] >> 1) & 1;
-        samples_delta[i] = delta_sample;
-        samples_delta_sign[i] = delta_sign;
+        out.samples_delta[i] = delta_sample;
+        out.samples_delta_sign[i] = delta_sign;
     }
 }

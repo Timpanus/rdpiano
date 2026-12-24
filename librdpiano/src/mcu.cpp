@@ -1,6 +1,8 @@
 #include "../include/mcu.h"
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 
 #define pPPC    m_ppc
 #define pPC     m_pc
@@ -283,6 +285,13 @@ void Mcu::reset()
   m_in_cmd = false;
   m_cmd_sp = 0;
   std::fill(std::begin(key_count), std::end(key_count), 0);
+  std::fill(std::begin(key_sustained), std::end(key_sustained), false);
+  std::fill(std::begin(replay_vel), std::end(replay_vel), 0);
+  std::fill(std::begin(strike_vel), std::end(strike_vel), 0);
+  std::fill(std::begin(replayed), std::end(replayed), false);
+  // bytes queued for the previous run would reach a firmware that knows
+  // nothing of them (e.g. a note-on whose key state was just cleared)
+  commands_queue.clear();
   sustain_down = false;
   sustain_sent = 0;  // CPU-B starts with the pedal up
 
@@ -495,10 +504,14 @@ u8 Mcu::read_byte(u16 addr)
       commands_queue.pop();
 
       // First byte of a program change (0x3n): CPU-B forgets the pedal
-      // state. Re-send it if the pedal is still down.
+      // state. Re-send it if the pedal is still down (once, after the last
+      // of several program selects in a row: a repeated pedal-down is what
+      // desynchronises CPU-B's voice queues).
       if (PCD == 0xE12B && (data_comm_bus & 0xF0) == 0x30) {
         sustain_sent = 0;
-        if (sustain_down) {
+        bool another_select = !commands_queue.empty() &&
+                              (commands_queue.front() & 0xF0) == 0x30;
+        if (sustain_down && !another_select) {
           commands_queue.push(0x5F);
           sustain_sent = 1;
         }
@@ -546,7 +559,7 @@ u8 Mcu::read_byte(u16 addr)
   
   // params rom
   else if (addr >= 0x4000 && addr <= 0xbfff)
-    return params_rom[(addr - 0x4000) | ((latch_val & 0b11) << 15)];
+    return params[(addr - 0x4000) | ((latch_val & 0b11) << 15)];
   
   printf("%04x: unk read %04x\n", PCD, addr);
   return 0xFF;
@@ -631,6 +644,7 @@ s32 Mcu::generate_next_sample(bool sampleRate32)
 {
   s32 sample = sound_chip.update();
   run_sample_period(sampleRate32);
+  frame_count++;
   return sample;
 }
 
@@ -638,7 +652,10 @@ void Mcu::releaseAllKeys()
 {
   for (u8 key = 0; key < 128; key++) {
     if (key_count[key]) {
+      if (commands_queue.space() < 3)
+        return;
       key_count[key] = 0;
+      key_sustained[key] = sustain_down;
       commands_queue.push(0xB0);
       commands_queue.push(key);
       commands_queue.push(0x00);
@@ -667,8 +684,11 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     // the same pitch, e.g. DAW legato repeats ordered on-before-off).
     if (key_count[key] == 0)
       return;
+    if (key_count[key] == 1 && commands_queue.space() < 3)
+      return;  // queue full: keep the key down rather than split a message
     if (--key_count[key] > 0)
       return;
+    key_sustained[key] = sustain_down;
     commands_queue.push(0xB0);
     commands_queue.push(key);
     commands_queue.push(0x00);
@@ -680,6 +700,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     // note-on ordered before the previous note-off on the same tick): CPU-B
     // would lose track of the first voice, which then never gets released.
     // Release it first, like lifting and re-striking the key.
+    if (commands_queue.space() < 6)
+      return;  // queue full: drop the whole note
     if (key_count[key]) {
       commands_queue.push(0xB0);
       commands_queue.push(key);
@@ -687,6 +709,10 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
     }
     if (key_count[key] < 127)
       key_count[key]++;
+    key_sustained[key] = false;
+    replay_vel[key] = data3;
+    strike_vel[key] = data3;
+    replayed[key] = false;
     commands_queue.push(0xC0);
     commands_queue.push(key);
     commands_queue.push(data3);
@@ -695,6 +721,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
   // sustain
   else if (command == 0xB && data2 == 64) {
     sustain_down = data3 >= 64;
+    if (!sustain_down)
+      std::fill(std::begin(key_sustained), std::end(key_sustained), false);
     if (sustain_sent != (int)sustain_down) {
       commands_queue.push(0x50 | (sustain_down ? 0xF : 0x0));
       sustain_sent = sustain_down;
@@ -707,6 +735,7 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
       releaseAllKeys();
     if (data2 != 123) {
       sustain_down = false;
+      std::fill(std::begin(key_sustained), std::end(key_sustained), false);
       if (sustain_sent != 0) {
         commands_queue.push(0x50);
         sustain_sent = 0;
@@ -718,22 +747,97 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
 void Mcu::loadSounds(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7, const u8 *temp_paramsrom, size_t from_addr)
 {
   sound_chip.load_samples(temp_ic5, temp_ic6, temp_ic7);
-  
+  buildParamsImage(params_rom, temp_paramsrom, from_addr);
+  params = params_rom;
+}
+
+void Mcu::buildParamsImage(u8 *out, const u8 *temp_paramsrom, size_t from_addr)
+{
+  std::vector<u8> params_rom_tmp(0x20000);
   for (size_t srcpos = 0x00; srcpos < 0x20000; srcpos++) {
     params_rom_tmp[srcpos] = UNSCRAMBLE_DATA_CPUB(temp_paramsrom[UNSCRAMBLE_ADDR_PARAMS(srcpos)]);
   }
 
   for (size_t srcpos = 0x00; srcpos < 0x20000; srcpos++) {
-    params_rom[srcpos] = 0xff;
+    out[srcpos] = 0xff;
   }
-  
+
   size_t from_addr_aligned = from_addr >> 15 << 15;
   for (size_t srcpos = 0x00; srcpos < 0x8000; srcpos++) {
-    params_rom[srcpos+0x8000] = params_rom_tmp[srcpos+from_addr_aligned];
+    out[srcpos+0x8000] = params_rom_tmp[srcpos+from_addr_aligned];
   }
 
   size_t target = (from_addr - from_addr_aligned) + 0x4000;
-  params_rom[0x00] = 0x01;
-  params_rom[0x01] = (target >> 8) & 0xff;
-  params_rom[0x02] = target & 0xff;
+  out[0x00] = 0x01;
+  out[0x01] = (target >> 8) & 0xff;
+  out[0x02] = target & 0xff;
+}
+
+void Mcu::useSounds(const SoundChip::WaveRom *wave, const u8 *paramsImage)
+{
+  sound_chip.use_wave_rom(wave);
+  params = paramsImage ? paramsImage : params_rom;
+}
+
+void Mcu::prepareReplay()
+{
+  // Envelope level of the loudest part of each voice (env_value >> 20, a log
+  // scale of about 0.38 dB per step). Measured over the patches: a note's
+  // attack peaks near 250 at velocity 127 and about 0.63 lower per velocity
+  // step; below ~150 (some 37 dB under full level) it is barely audible.
+  int level[128] = {0};
+  for (int v = 0; v < 16; v++) {
+    int lv = sound_chip.voice_level(v);
+    u8 key = ram[0x30 + v] & 0x7f;
+    if ((ram[0x50 + v] & 0x01) && lv > level[key])
+      level[key] = lv;
+  }
+  // note-ons CPU-B has not taken in yet (no voice so far): their velocity
+  u8 pending_vel[128] = {0};
+  for (size_t i = 0; i + 2 < commands_queue.size(); i++)
+    if (commands_queue.at(i) == 0xC0)
+      pending_vel[commands_queue.at(i + 1) & 0x7f] = commands_queue.at(i + 2);
+  for (int key = 0; key < 128; key++) {
+    u8 vel = 0;
+    if (!key_count[key] && !key_sustained[key]) {
+      vel = 0;
+    } else if (pending_vel[key]) {
+      vel = pending_vel[key];
+    } else if (replayed[key] && replay_vel[key] &&
+               frame_count - replay_frame[key] < 1600) {
+      // replayed moments ago (switches in quick succession): its attack may
+      // not have risen yet, so its level says little; keep its velocity
+      vel = replay_vel[key];
+    } else if (level[key] >= 150) {
+      int v = (int)lround(127.0 - (250.0 - level[key]) / 0.63);
+      // never louder than the note was struck (the estimate overshoots
+      // slightly, which would build up over repeated switches)
+      int cap = strike_vel[key] ? strike_vel[key] : 127;
+      vel = (u8)std::min(cap, std::max(1, v));
+    }
+    replay_vel[key] = vel;
+  }
+}
+
+void Mcu::replayKeys()
+{
+  for (u8 key = 0; key < 128; key++) {
+    if (!replay_vel[key] || (!key_count[key] && !key_sustained[key]))
+      continue;
+    if (commands_queue.space() < 9)
+      return;
+    commands_queue.push(0xB0);
+    commands_queue.push(key);
+    commands_queue.push(0x00);
+    commands_queue.push(0xC0);
+    commands_queue.push(key);
+    commands_queue.push(replay_vel[key]);
+    replayed[key] = true;
+    replay_frame[key] = frame_count;
+    if (!key_count[key]) {  // only held by the pedal: release it again
+      commands_queue.push(0xB0);
+      commands_queue.push(key);
+      commands_queue.push(0x00);
+    }
+  }
 }

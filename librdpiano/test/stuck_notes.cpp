@@ -193,11 +193,13 @@ struct Sim {
   }
   ~Sim() { delete mcu; }
 
+  // as RdPiano_juceAudioProcessor::tuneBytes: 438..446 Hz in 0.1 Hz steps
   void tuneBytes(u8 &msb, u8 &lsb) const {
-    msb = masterTune < 0 ? 0x7f : 0x00;
-    lsb = (int8_t)(floor(abs(masterTune) / 32767.0 * 16.0) * 4) & 0xff;
-    if (lsb > 0x3c) lsb = 0x3c;
-    if (masterTune < 0) lsb = 0x48 + lsb;
+    double t = std::max(-1.0, std::min(1.0, masterTune / 32767.0));
+    double hz = 442.0 + std::round(t * 40.0) / 10.0;
+    int n = (int)std::lround(4096.0 * std::log2(hz / 442.0));
+    msb = (u8)((n >> 7) & 0x7f);
+    lsb = (u8)(n & 0x7f);
   }
 
   // RdPiano_juceAudioProcessor::mcuReset (constructor and prepareToPlay)

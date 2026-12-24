@@ -122,6 +122,89 @@ so the pedal state is re-sent after one if the pedal is still down.
 per sample instead of a fixed instruction count. It made no difference in the
 tests, so the plugin keeps the original timing.
 
+## Real-time safety and transitions
+
+Ideas taken from the claudiodevia fork (GPL-3, as this project), reimplemented
+here:
+
+* **No allocation on the audio thread.** The command queue to CPU-B was a
+  `std::queue`, which allocates as it grows; it is now a fixed 4 K ring buffer
+  (`command_queue.h`). A note that does not fit is dropped whole rather than
+  split. `plugin_host` counts allocations inside `processBlock`: 0 in every
+  test.
+* **Patch and master-tune changes no longer run on the UI thread.**
+  `setCurrentProgram` decoded the patch's ROMs while holding the emulator lock
+  (the audio thread waited for it), and `setMasterTune` ran 200 emulator
+  samples from the UI thread. Every patch is now decoded once at startup;
+  changes are requests that the audio thread applies: 10 ms fade-out, switch
+  (pointer swap, firmware commands with their 5 ms pauses), 15 ms fade-in.
+  A program select makes CPU-B drop every voice; before, held notes were
+  simply cut. Now the keys still down and the notes held by the sustain
+  pedal are struck again on the new patch if they are still audible, with
+  the velocity whose attack matches the level they had decayed to (from the
+  sound chip's envelope level: about 0.38 dB per step, and a velocity-127
+  attack peaks near the same level on every patch), never louder than it was
+  struck. A note replayed less than 50-80 ms earlier keeps its replay
+  velocity (its attack may not have risen yet), so switches in quick
+  succession neither drop nor ratchet notes. Measured: the level 60 ms after
+  a switch is within -4..+7 dB of the level just before it (the patches
+  themselves differ that much), and keys held through 40 patch changes 4 ms
+  apart keep sounding. A switch to another emulator rate
+  waits until the output (chorus tail included) is silent, as it restarts
+  the resamplers.
+* **Chorus and phaser fade in and out over 10 ms**, and an effect is cleared
+  when switched back on: while off it is not run, so its delay lines still
+  held the sound from when it was last on and replayed it.
+* **Volume is smoothed** (20 ms) and applied at the output, so automation no
+  longer steps (zipper noise).
+* `Mcu::reset()` empties the command queue: bytes left from before a reset
+  reached a firmware with no record of them.
+
+Measured with `rdpiano_juce/Tests/transitions.py` (patch changes with keys
+held and with the pedal, master tune, effect and volume switches, 40 patch
+changes 4 ms apart): no step in any fade or switch is sharper than the music
+around it, held and pedal-held notes continue on the new patch, and nothing
+is left sounding. With no changes during a performance the output matches
+the previous version (correlation 0.9998; it differs only at startup, by
+the queue reset).
+
+### Master tune
+
+CPU-B's tune command (handler at `$E18E`) takes two 7-bit bytes forming a
+13-bit two's complement number n and adds 2n to every voice's pitch, in units
+of 1/8192 octave (0.146 cents). The RD-1000's panel CPU (CPU-A) sends
+(knob position - 15) * 8 for its 32-position knob: -17.6 to +18.8 cents
+around 442 Hz. The MKS-20 manual specifies A = 438 to 446 Hz in 0.1 Hz steps.
+
+The plugin encoded negative values wrongly (`0x48 + x` instead of a two's
+complement), so flat tuning made no sense: -max was -36.3 cents, -half -7.0
+cents, against +17.6 / +9.4 cents sharp. Master tune now follows the MKS-20:
+442 Hz at 0, 438.0 to 446.0 Hz in 0.1 Hz steps (the editor shows the value),
+each step converted exactly to pitch units. Measured on A3: 446.00 Hz at +max
+(+15.6 cents), 437.98 Hz at -max (-15.8 cents), every step within 0.1 cents
+of its target (the firmware's resolution is 0.29 cents).
+
+### Phaser DC offset
+
+The phaser model settles to a fixed DC offset after any input instead of
+returning to 0: its program adds a constant to the output sum and its
+all-pass sections truncate in a feedback loop, so with no input the state
+sticks (a static dead band, not an oscillation: about -65 dBFS on its own
+scale, -55 dBFS at the plugin output). The DSP it emulates does the same; its
+output is AC-coupled. The phaser output now goes through a 2nd-order DC
+blocker (`Source/DCBlocker.hpp`, Tittelbach-Helmrich), 2 Hz at the 20 kHz
+emulator rate (3.2 Hz at 32 kHz): under 0.001 dB at A0 (27.5 Hz), group delay
+0.6 ms at A0 (1 ms at 32 kHz), 0.15 ms at A1 and under 0.06 ms from 110 Hz
+up. The rest of the signal path is untouched.
+
+That offset also broke patch changes in the first version of the
+transitions above: with the phaser on after playing, a patch change waited
+for an output silence that never came, and the plugin stayed muted. The
+silence check is now made before the phaser, `transitions.py` has a case for
+it, and `plugin_host` warns if a patch or tune change is still pending at the
+end of a run. `plugin_host` also no longer counts DC as a hung note and
+reports it separately.
+
 ## Tools
 
 `librdpiano/test/stuck_notes.cpp`: headless harness around the emulator core,
@@ -145,9 +228,11 @@ its own sample, as the fixed plugin does. `--wild` adds all 128 keys, all 16
 channels, note-off as velocity-0 note-on, overlapping same-key notes,
 continuous pedal sweeps, CC120/CC123, program changes and ignored controllers.
 `--host-events` adds plugin resets, patch switches and master-tune changes in
-mid-performance. Each run also counts nested MIDI-command interrupts (cause B)
-and silent voices the firmware still counts as active. Build with
-`-DORIG_CORE` against the upstream sources to compare.
+mid-performance (modelled on the plugin before patch and tune changes moved
+to the audio thread; `plugin_host --at` drives the current ones). Each run
+also counts nested MIDI-command interrupts (cause B) and silent voices the
+firmware still counts as active. Build with `-DORIG_CORE` against the
+upstream sources to compare.
 
 ## Building
 
@@ -162,10 +247,17 @@ processor (links the Release `rdpiano_juce.lib` from `build/build-win.sh`).
 Build it with `rdpiano_juce/Tests/build_plugin_host.bat`, then run
 `plugin_host <file.mid> [--block N] [--rate N] [--tail S] [--program N]
 [--varblock] [--tiny] [--seed N] [--out F.flac|F.wav] [--normalize]
-[--set "Param Name=value"] [--lift-pedal]`. Exit code 3 means a hung note.
-`--out` renders the performance to a 24-bit file through the real plugin;
-`--lift-pedal` lifts the sustain pedal after the last note, for recordings
-that end with the pedal held (which otherwise rings on, correctly).
+[--set "Param Name=value"] [--lift-pedal] [--at T ACTION]`. Exit code 3
+means a hung note. `--out` renders the performance to a 24-bit file through
+the real plugin; `--lift-pedal` lifts the sustain pedal after the last note,
+for recordings that end with the pedal held (which otherwise rings on,
+correctly). `--at T program=N`, `--at T tune=V` and `--at T "Param Name=v"`
+change the patch, master tune or a parameter at T seconds (repeatable). It
+also reports how many memory allocations happened inside `processBlock`.
+
+`rdpiano_juce/Tests/transitions.py HOST OUTDIR` renders patch, tune, effect
+and volume changes through `plugin_host` and measures clicks, continuity and
+hung notes (needs numpy).
 
 The harness option `--plugin` replays with the fixed plugin's exact block
 timing, for comparing harness and plugin runs.
