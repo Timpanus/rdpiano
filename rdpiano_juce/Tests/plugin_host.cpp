@@ -22,7 +22,8 @@
 //
 // Exit code 3 = sound still present after the tail (hung note; DC is not
 // counted, but a DC offset left at the end is reported).
-// HOST_VERBOSE=1 prints every MIDI event fed to the plugin; HOST_RAWTAIL=1
+// HOST_VERBOSE=1 prints every MIDI event fed to the plugin; HOST_TRACE=1
+// prints patch / tune transition states and replay velocities; HOST_RAWTAIL=1
 // prints the emulator's raw output level and voice table after the tail.
 
 // Diagnostic access to the emulator's internals (voice state); the class
@@ -239,6 +240,21 @@ int main(int argc, char **argv) {
     inProcessBlock = true;
     p->processBlock(sub, midi);
     inProcessBlock = false;
+    if (getenv("HOST_TRACE")) {  // patch / tune transition states
+      auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+      static int lastState = 0;
+      int st = (int)rp->transition;
+      if (st != lastState) {
+        printf("  t=%.4f transition %d -> %d (patch %d)", pos / rate, lastState, st, rp->activePatch);
+        if (st == 3 || st == 4) {
+          printf(" replay:");
+          for (int k = 0; k < 128; k++)
+            if (rp->mcu->replay_vel[k]) printf(" %d@%d", k, rp->mcu->replay_vel[k]);
+        }
+        printf("\n");
+        lastState = st;
+      }
+    }
     if (outPath.isNotEmpty()) {
       for (int ch = 0; ch < 2; ch++) rec.copyFrom(ch, (int)pos, sub, ch, 0, (int)n);
       recLen = pos + n;
@@ -259,6 +275,22 @@ int main(int argc, char **argv) {
       }
     }
   }
+  {
+    // a change requested near the end may still be fading: give it up to
+    // 1 s more of silence (not measured) before checking it was carried out
+    auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
+    for (int64_t extra = 0; extra < (int64_t)rate &&
+                            (rp->handledSerial != rp->changeSerial.load() ||
+                             rp->transition != RdPiano_juceAudioProcessor::Transition::Idle);
+         extra += block) {
+      juce::AudioBuffer<float> sub(buf.getArrayOfWritePointers(), 2, block);
+      midi.clear();
+      sub.clear();
+      inProcessBlock = true;
+      p->processBlock(sub, midi);
+      inProcessBlock = false;
+    }
+  }
   printf("allocations inside processBlock: %lu\n", blockAllocs);
   printf("peak output over the whole run: %.1f dBFS\n",
          peakAll > 0 ? 20 * std::log10(peakAll) : -999.0);
@@ -275,6 +307,14 @@ int main(int argc, char **argv) {
     auto *rp = static_cast<RdPiano_juceAudioProcessor *>(p.get());
     if (rp->fifoUnderflows)
       printf("WARNING: output FIFO ran dry %lu times\n", rp->fifoUnderflows);
+    // a patch / tune change must have been carried out by the end
+    if (rp->handledSerial != rp->changeSerial.load() ||
+        rp->transition != RdPiano_juceAudioProcessor::Transition::Idle)
+      printf("WARNING: patch / tune change still pending at the end "
+             "(state %d, muted frames %d, step %d/%d, CPU-B busy %d)\n",
+             (int)rp->transition, rp->transitionMutedFrames,
+             rp->transitionStepIndex, rp->transitionStepCount,
+             (int)rp->mcu->commandsPending());
   }
   if (getenv("HOST_RAWTAIL")) {
     // diagnostic: raw emulator output right after the render (no EQ/chorus/

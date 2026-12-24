@@ -11,6 +11,7 @@
 #include "../../librdpiano/include/mcu.h"
 #include "lsp/spaced.h"
 #include "lsp/phaser.h"
+#include "DCBlocker.hpp"
 #include "resample/libresample.h"
 #include <JuceHeader.h>
 #include <atomic>
@@ -136,7 +137,8 @@ public:
   enum class Transition { Idle, FadeOut, WaitApply, Commands, FadeIn };
   Transition transition = Transition::Idle;
   float transitionGain = 1.0f;
-  int transitionMutedFrames = 0;
+  int transitionMutedFrames = 0;   // emulator frames of silent output
+  int transitionWaitedFrames = 0;  // emulator frames since it was muted
   int transitionWait = 0;     // emulator frames before the next command step
   int transitionTimeout = 0;  // emulator frames left to wait for CPU-B
   struct CommandStep {
@@ -150,10 +152,17 @@ public:
   void applyRequestedChange(int &emuRate);
   float nextTransitionGain(int emuRate);
   static void tuneBytes(int tune, u8 &msb, u8 &lsb);
+  static double tuneHz(int tune);  // A4 for a masterTune value
 
   // Chorus / phaser on-off crossfades: 0 = bypassed, 1 = effect only.
   float chorusMix = 1.0f;
   float phaserMix = 0.0f;
+  // The phaser model (like the DSP it emulates, whose output is AC-coupled)
+  // settles to a fixed DC offset after any input: 2nd-order blocker on its
+  // output only, 2 Hz at 20 kHz (3.2 Hz on the 32 kHz patches; kept, so a
+  // patch switch does not clear it): < 0.001 dB and 6-9 degrees at A0.
+  DCBlocker<double> phaserDcL{20000.0, 2.0, 2};
+  DCBlocker<double> phaserDcR{20000.0, 2.0, 2};
   juce::SmoothedValue<float> volumeSmoothed;
 
   unsigned long midiMessageCount = 0;

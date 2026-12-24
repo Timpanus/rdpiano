@@ -287,6 +287,8 @@ void Mcu::reset()
   std::fill(std::begin(key_count), std::end(key_count), 0);
   std::fill(std::begin(key_sustained), std::end(key_sustained), false);
   std::fill(std::begin(replay_vel), std::end(replay_vel), 0);
+  std::fill(std::begin(strike_vel), std::end(strike_vel), 0);
+  std::fill(std::begin(replayed), std::end(replayed), false);
   // bytes queued for the previous run would reach a firmware that knows
   // nothing of them (e.g. a note-on whose key state was just cleared)
   commands_queue.clear();
@@ -642,6 +644,7 @@ s32 Mcu::generate_next_sample(bool sampleRate32)
 {
   s32 sample = sound_chip.update();
   run_sample_period(sampleRate32);
+  frame_count++;
   return sample;
 }
 
@@ -708,6 +711,8 @@ void Mcu::sendMidiCmd(u8 data1, u8 data2, u8 data3)
       key_count[key]++;
     key_sustained[key] = false;
     replay_vel[key] = data3;
+    strike_vel[key] = data3;
+    replayed[key] = false;
     commands_queue.push(0xC0);
     commands_queue.push(key);
     commands_queue.push(data3);
@@ -793,15 +798,24 @@ void Mcu::prepareReplay()
     if (commands_queue.at(i) == 0xC0)
       pending_vel[commands_queue.at(i + 1) & 0x7f] = commands_queue.at(i + 2);
   for (int key = 0; key < 128; key++) {
-    replay_vel[key] = 0;
-    if (!key_count[key] && !key_sustained[key])
-      continue;
-    if (pending_vel[key]) {
-      replay_vel[key] = pending_vel[key];
+    u8 vel = 0;
+    if (!key_count[key] && !key_sustained[key]) {
+      vel = 0;
+    } else if (pending_vel[key]) {
+      vel = pending_vel[key];
+    } else if (replayed[key] && replay_vel[key] &&
+               frame_count - replay_frame[key] < 1600) {
+      // replayed moments ago (switches in quick succession): its attack may
+      // not have risen yet, so its level says little; keep its velocity
+      vel = replay_vel[key];
     } else if (level[key] >= 150) {
-      int vel = (int)lround(127.0 - (250.0 - level[key]) / 0.63);
-      replay_vel[key] = (u8)std::min(127, std::max(1, vel));
+      int v = (int)lround(127.0 - (250.0 - level[key]) / 0.63);
+      // never louder than the note was struck (the estimate overshoots
+      // slightly, which would build up over repeated switches)
+      int cap = strike_vel[key] ? strike_vel[key] : 127;
+      vel = (u8)std::min(cap, std::max(1, v));
     }
+    replay_vel[key] = vel;
   }
 }
 
@@ -818,6 +832,8 @@ void Mcu::replayKeys()
     commands_queue.push(0xC0);
     commands_queue.push(key);
     commands_queue.push(replay_vel[key]);
+    replayed[key] = true;
+    replay_frame[key] = frame_count;
     if (!key_count[key]) {  // only held by the pedal: release it again
       commands_queue.push(0xB0);
       commands_queue.push(key);

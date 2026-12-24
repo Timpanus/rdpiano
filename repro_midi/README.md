@@ -143,9 +143,13 @@ here:
   pedal are struck again on the new patch if they are still audible, with
   the velocity whose attack matches the level they had decayed to (from the
   sound chip's envelope level: about 0.38 dB per step, and a velocity-127
-  attack peaks near the same level on every patch). Measured: the level
-  60 ms after a switch is within -4..+7 dB of the level just before it (the
-  patches themselves differ that much). A switch to another emulator rate
+  attack peaks near the same level on every patch), never louder than it was
+  struck. A note replayed less than 50-80 ms earlier keeps its replay
+  velocity (its attack may not have risen yet), so switches in quick
+  succession neither drop nor ratchet notes. Measured: the level 60 ms after
+  a switch is within -4..+7 dB of the level just before it (the patches
+  themselves differ that much), and keys held through 40 patch changes 4 ms
+  apart keep sounding. A switch to another emulator rate
   waits until the output (chorus tail included) is silent, as it restarts
   the resamplers.
 * **Chorus and phaser fade in and out over 10 ms**, and an effect is cleared
@@ -164,16 +168,42 @@ is left sounding. With no changes during a performance the output matches
 the previous version (correlation 0.9998; it differs only at startup, by
 the queue reset).
 
-Seen on the way, not changed:
+### Master tune
 
-* Master tune is not symmetric (A3 measures +17.6 cents at +max but -36.3
-  cents at -max, and +9.4 / -7.0 cents at half range). The plugin sends the
-  encoding it always did.
-* The phaser model settles to a constant DC offset after any input instead
-  of returning to 0 (fixed-point rounding; -66 dBFS on its own scale, about
-  -55 dBFS at the plugin output after loud playing). Inaudible, but it never
-  decays. `plugin_host` no longer counts DC as a hung note and reports it
-  separately.
+CPU-B's tune command (handler at `$E18E`) takes two 7-bit bytes forming a
+13-bit two's complement number n and adds 2n to every voice's pitch, in units
+of 1/8192 octave (0.146 cents). The RD-1000's panel CPU (CPU-A) sends
+(knob position - 15) * 8 for its 32-position knob: -17.6 to +18.8 cents
+around 442 Hz. The MKS-20 manual specifies A = 438 to 446 Hz in 0.1 Hz steps.
+
+The plugin encoded negative values wrongly (`0x48 + x` instead of a two's
+complement), so flat tuning made no sense: -max was -36.3 cents, -half -7.0
+cents, against +17.6 / +9.4 cents sharp. Master tune now follows the MKS-20:
+442 Hz at 0, 438.0 to 446.0 Hz in 0.1 Hz steps (the editor shows the value),
+each step converted exactly to pitch units. Measured on A3: 446.00 Hz at +max
+(+15.6 cents), 437.98 Hz at -max (-15.8 cents), every step within 0.1 cents
+of its target (the firmware's resolution is 0.29 cents).
+
+### Phaser DC offset
+
+The phaser model settles to a fixed DC offset after any input instead of
+returning to 0: its program adds a constant to the output sum and its
+all-pass sections truncate in a feedback loop, so with no input the state
+sticks (a static dead band, not an oscillation: about -65 dBFS on its own
+scale, -55 dBFS at the plugin output). The DSP it emulates does the same; its
+output is AC-coupled. The phaser output now goes through a 2nd-order DC
+blocker (`Source/DCBlocker.hpp`, Tittelbach-Helmrich), 2 Hz at the 20 kHz
+emulator rate (3.2 Hz at 32 kHz): under 0.001 dB at A0 (27.5 Hz), group delay
+0.6 ms at A0 (1 ms at 32 kHz), 0.15 ms at A1 and under 0.06 ms from 110 Hz
+up. The rest of the signal path is untouched.
+
+That offset also broke patch changes in the first version of the
+transitions above: with the phaser on after playing, a patch change waited
+for an output silence that never came, and the plugin stayed muted. The
+silence check is now made before the phaser, `transitions.py` has a case for
+it, and `plugin_host` warns if a patch or tune change is still pending at the
+end of a run. `plugin_host` also no longer counts DC as a hung note and
+reports it separately.
 
 ## Tools
 

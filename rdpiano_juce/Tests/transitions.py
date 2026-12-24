@@ -127,12 +127,14 @@ rows.append(('B pedal-held notes, patch 0->6, pedal up 3.5 s', res,
              'click at change %.1f dB' % click(x, sr, 1.5 + lat, 1.0, 1.4, True)))
 
 # C: master tune while a note is held (A3 = 220 Hz nominal)
+# (chorus off: its pitch modulation skews the pitch measurement)
 x, sr, res = run('C_tune', chord(0.1, 4.0, keys=(57,)),
-                 [(1.5, 'tune=32767'), (2.75, 'tune=-32768')])
+                 [(1.5, 'tune=32767'), (2.75, 'tune=-32768')],
+                 extra=['--set', 'Chorus Enabled=0'])
 f0 = pitch(x, sr, 0.6, 1.4, 200, 240)
 f1 = pitch(x, sr, 1.8, 2.6, 200, 240)
 f2 = pitch(x, sr, 3.1, 3.9, 200, 240)
-rows.append(('C held A3, tune +max then -max', res,
+rows.append(('C held A3, tune +max (446 Hz, +15.6 c) then -max (438 Hz, -15.7 c)', res,
              'pitch %.3f -> %.3f (%+.1f cents) -> %.3f Hz (%+.1f cents)' % (
                  f0, f1, 1200 * np.log2(f1 / f0), f2, 1200 * np.log2(f2 / f0)),
              'RMS after changes %.1f, %.1f dB; clicks %.1f, %.1f dB' % (
@@ -168,6 +170,15 @@ acts = [(1.0 + 0.004 * i, 'program=%d' % (i % 16)) for i in range(40)]
 x, sr, res = run('G_rapid', chord(0.1, 3.0), acts, block=64)
 rows.append(('G 40 patch changes 4 ms apart (block 64)', res,
              'RMS 1.6-2.9 s %.1f dB, 3.5-4 s %.1f dB' % (rms(x, sr, 1.6, 2.9), rms(x, sr, 3.5, 4.0)), ''))
+
+# H: phaser on, patch change (to the 32 kHz harpsichord) while keys are held:
+# the switch must happen (the phaser's output never returns exactly to 0)
+x, sr, res = run('H_phaser_patch', chord(0.1, 4.0),
+                 [(0.05, 'EFX Enabled=1'), (1.5, 'program=3')])
+rows.append(('H phaser on, keys held, patch 0->3', res,
+             'RMS 1.0-1.4 %.1f | 1.6-2.0 %.1f (silence here = switch never happened) dB' % (
+                 rms(x, sr, 1.0, 1.4), rms(x, sr, 1.6, 2.0)),
+             'click in fade-out/switch %.1f dB' % click(x, sr, 1.5 + lat, 1.0, 1.4, True)))
 
 for name, res, a, b in rows:
     print(name)

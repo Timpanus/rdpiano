@@ -75,6 +75,10 @@ private:
   u8 key_count[128] = {0};
   bool key_sustained[128] = {0};  // released while the pedal was down
   u8 replay_vel[128] = {0};       // see prepareReplay (0 = do not replay)
+  u8 strike_vel[128] = {0};       // velocity of the last real note-on
+  u32 replay_frame[128] = {0};    // frame_count when last replayed
+  bool replayed[128] = {0};       // replayed since its last real note-on
+  u32 frame_count = 0;            // samples generated
   // Sustain pedal: state from MIDI, and the state last sent to CPU-B (-1 =
   // unknown). Only changes are sent: CPU-B's pedal handlers move voices
   // between its allocation queues, and a burst of identical commands (from a

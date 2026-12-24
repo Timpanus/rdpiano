@@ -297,13 +297,22 @@ void RdPiano_juceAudioProcessor::setMasterTune(int16_t tune) {
   sendChangeMessage();
 }
 
+// Master tune as the MKS-20 offers it: A = 438.0 to 446.0 Hz in 0.1 Hz
+// steps, 442 Hz (the instrument's own pitch) at 0. masterTune spans
+// -32767..32767 over that range.
+double RdPiano_juceAudioProcessor::tuneHz(int tune) {
+  const double t = juce::jlimit(-1.0, 1.0, tune / 32767.0);
+  return 442.0 + std::round(t * 40.0) / 10.0;
+}
+
+// CPU-B's tune command (handler at $E18E) takes two 7-bit bytes forming a
+// 13-bit two's complement number n, and adds 2n to every pitch, in units of
+// 1/8192 octave (as CPU-A sends it: knob position * 8). The old encoding
+// (0x48 + x for negative values) made flat tuning wrong: -max was -36 cents.
 void RdPiano_juceAudioProcessor::tuneBytes(int tune, u8 &msb, u8 &lsb) {
-  msb = tune < 0 ? 0x7f : 0x00;
-  lsb = (int8_t)(floor(abs(tune) / 32767.0 * 16.0) * 4) & 0xff;
-  if (lsb > 0x3c)
-    lsb = 0x3c;
-  if (tune < 0)
-    lsb = 0x48 + lsb;
+  const int n = (int)std::lround(4096.0 * std::log2(tuneHz(tune) / 442.0));
+  msb = (u8)((n >> 7) & 0x7f);
+  lsb = (u8)(n & 0x7f);
 }
 
 const SoundChip::WaveRom *RdPiano_juceAudioProcessor::patchWave(int patch) const {
@@ -397,6 +406,7 @@ float RdPiano_juceAudioProcessor::nextTransitionGain(int emuRate) {
     if (transitionGain <= 0.0f) {
       transitionGain = 0.0f;
       transitionMutedFrames = 0;
+      transitionWaitedFrames = 0;
       transition = Transition::WaitApply;
     }
     return transitionGain;
@@ -456,6 +466,8 @@ void RdPiano_juceAudioProcessor::prepareToPlay(double sampleRate,
   phaser->reset();
   chorusMix = *chorusEnabled ? 1.0f : 0.0f;
   phaserMix = *efxEnabled ? 1.0f : 0.0f;
+  phaserDcL.Reset();
+  phaserDcR.Reset();
   volumeSmoothed.reset(sampleRate, 0.02);
   volumeSmoothed.setCurrentAndTargetValue(*volume);
 
@@ -598,8 +610,11 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
              transition == Transition::FadeIn)
       transition = Transition::FadeOut;
   }
+  // switch once the output has been silent for 5 ms, or at the latest 60 ms
+  // after the emulator was muted (any effect tail is gone by then)
   if (transition == Transition::WaitApply &&
-      transitionMutedFrames >= this->sourceSampleRate.load() / 200) {  // 5 ms
+      (transitionMutedFrames >= this->sourceSampleRate.load() / 200 ||
+       transitionWaitedFrames >= this->sourceSampleRate.load() * 3 / 50)) {
     int rate = this->sourceSampleRate.load();
     mcuLock.enter();
     applyRequestedChange(rate);
@@ -667,8 +682,11 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   const bool phaserOn = *efxEnabled;
   if (chorusOn && chorusMix <= 0.0f)
     spaceD->reset();
-  if (phaserOn && phaserMix <= 0.0f)
+  if (phaserOn && phaserMix <= 0.0f) {
     phaser->reset();
+    phaserDcL.Reset();
+    phaserDcR.Reset();
+  }
   const float fxStep = 1.0f / (0.010f * sourceSampleRate);
 
   spaceD->rate =
@@ -713,6 +731,18 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     outL >>= 5;
     outR >>= 5;
 
+    // Waiting to switch patch: the sound (chorus tail included) must have
+    // died away first, as a switch to another emulator rate restarts the
+    // resamplers and the output FIFO. Checked before the phaser, whose output
+    // never returns to 0 (its DC, removed below); the chorus can also settle
+    // a few units off 0, so +-16 units (-84 dB) counts as silent.
+    if (transition == Transition::WaitApply) {
+      transitionWaitedFrames++;
+      if (std::abs(outL) > 16 || std::abs(outR) > 16)
+        transitionMutedFrames = 0;
+    }
+
+    float mixL = (float)outL, mixR = (float)outR;
     if (phaserOn ? phaserMix < 1.0f : phaserMix > 0.0f)
       phaserMix = phaserOn ? std::min(1.0f, phaserMix + fxStep)
                            : std::max(0.0f, phaserMix - fxStep);
@@ -720,25 +750,17 @@ void RdPiano_juceAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
       phaser->audioInL = outL << 4;
       phaser->audioInR = outR << 4;
       phaser->process();
-      int32_t wetL = phaser->audioOutL >> 5;
-      int32_t wetR = phaser->audioOutR >> 5;
-      if (phaserMix < 1.0f) {
-        wetL = outL + (int32_t)lrintf((float)(wetL - outL) * phaserMix);
-        wetR = outR + (int32_t)lrintf((float)(wetR - outR) * phaserMix);
-      }
-      outL = wetL;
-      outR = wetR;
+      double wetL = phaser->audioOutL >> 5;
+      double wetR = phaser->audioOutR >> 5;
+      phaserDcL.Process(&wetL, &wetL, 1);
+      phaserDcR.Process(&wetR, &wetR, 1);
+      mixL = (float)(outL + (wetL - outL) * phaserMix);
+      mixR = (float)(outR + (wetR - outR) * phaserMix);
     }
 
-    // Waiting to switch patch: the output after the effects (chorus tail
-    // included) must be silent first, as a switch to another emulator rate
-    // restarts the resamplers and the output FIFO.
-    if (transition == Transition::WaitApply && (std::abs(outL) > 1 || std::abs(outR) > 1))
-      transitionMutedFrames = 0;
-
     // volume is applied (smoothed) at the output
-    emu_sample_bufferL[i] = outL / 65536.0f;
-    emu_sample_bufferR[i] = outR / 65536.0f;
+    emu_sample_bufferL[i] = mixL / 65536.0f;
+    emu_sample_bufferR[i] = mixR / 65536.0f;
   }
   mcuLock.exit();
 
