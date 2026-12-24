@@ -5,6 +5,9 @@ on:
   push:
     branches: 
       - '**'
+  # Releases are made on request only: Actions > RdPiano > Run workflow
+  # (on main) builds everything and publishes the "latest" prerelease.
+  workflow_dispatch:
 
 jobs:
   # Renders fixed MIDI through the emulator and effects and fails if the
@@ -122,7 +125,7 @@ jobs:
   release:
     name: "Release"
     needs: [build-win, build-osx, build-linux]
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: "ubuntu-latest"
     steps:
       - uses: actions/checkout@v3.3.0
