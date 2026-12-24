@@ -1,3 +1,22 @@
+# Changes in this fork
+
+This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs and adds features to the plugin. The main changes:
+
+- **No more stuck notes.** Repeated keys, fast voice stealing and small or odd host block sizes no longer leave notes hanging.
+- **Sample-accurate MIDI timing** with a constant latency reported to the host. Before, the timing jitter depended on block size and reached 12 ms.
+- **Real-time safe.** MIDI goes through a lock-free queue, and the audio thread no longer locks or allocates.
+- **Smooth changes.** Patch, tune, effect and volume changes fade instead of clicking, and held notes keep sounding through a patch change.
+- **Phaser DC offset removed** with a DC blocker on the phaser output.
+- **Master tune matches the MKS-20:** 438–446 Hz in 0.1 Hz steps, centred on 442 Hz.
+- **6 dB more headroom** in the chorus and phaser, so loud chords no longer clip.
+- **Sostenuto (CC66) and soft (CC67) pedals.**
+- **MIDI program change** selects patches 0–15.
+- **Host automation** of the volume and dial controls records properly.
+- **Optional patch levelling** ("Level Patches", off by default) evens out loudness across the 16 patches.
+- **Tests:** a stuck-note harness, and a sound-regression test that runs in CI.
+
+Details are in [repro_midi/README.md](repro_midi/README.md). The download links below are for the original project's builds, which don't include these changes.
+
 # IMPORTANT NOTE
 
 This project is staying here for archival purposes, since it documents how the original chips work with silicon traces and verilog code.
