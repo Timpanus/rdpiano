@@ -22,7 +22,7 @@ Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis wo
 
 ## Downloads (this fork)
 
-All builds are on the [latest release](https://github.com/Timpanus/rdpiano/releases/tag/latest) page, one zip per platform and format, for example `RdPiano-Windows-x64-VST3.zip`:
+All builds are on the [latest release](https://github.com/Timpanus/rdpiano/releases/latest) page, one zip per platform and format, for example `RdPiano-2.0.0-Windows-x64-VST3.zip`. This fork's plugins are version 2.0.0 and up (the original project's are 1.0.0).
 
 | Platform | Formats |
 |---|---|
@@ -106,7 +106,7 @@ More info on this guide: https://www.osirisguitar.com/2020/04/01/how-to-make-uns
 
 `rdpiano_juce/build/build-win.sh` (`ARCH=ARM64` for Windows on ARM, built on an ARM64 machine), `build-osx.sh` and `build-linux.sh` do all of this, as CI does. The CLAP is built afterwards with CMake from the same shared code: `rdpiano_juce/build/build-clap.sh` (see `rdpiano_juce/CMakeLists.txt`).
 
-In this fork, releases are published by CI as the `latest` release, never automatically on a plain push: either merge a pull request that has the `release` label, or run the workflow by hand (Actions > RdPiano > Run workflow, on `main`). A release is only published if every build and sound test passes.
+In this fork, releases are published by CI, never automatically on a plain push: either merge a pull request that has the `release` label, or run the workflow by hand (Actions > RdPiano > Run workflow, on `main`). A release is only published if every build and sound test passes. Each release is tagged `v<version>`, with the version set once in `rdpiano_juce/rdpiano_juce.jucer` (Projucer: Project Settings > Project Version; `rdpiano_juce/build/version.sh` prints it); raise it before releasing again, or the release step stops with an error.
 
 ## Acknowledgements
 

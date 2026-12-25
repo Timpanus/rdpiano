@@ -20,7 +20,16 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
 set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO")
 set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO")
 
-project(RdPianoCLAP VERSION 1.0.0)
+# the plugin version is set once, in rdpiano_juce.jucer
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rdpiano_juce.jucer" JUCER_PROJECT)
+string(REGEX MATCH "<JUCERPROJECT[^>]* version=\"([0-9.]+)\"" _ "${JUCER_PROJECT}")
+set(RDPIANO_VERSION "${CMAKE_MATCH_1}")
+if (NOT RDPIANO_VERSION)
+    message(FATAL_ERROR "No version in rdpiano_juce.jucer")
+endif ()
+message(STATUS "RdPiano version ${RDPIANO_VERSION}")
+
+project(RdPianoCLAP VERSION ${RDPIANO_VERSION})
 
 set(PATH_TO_JUCE "${CMAKE_CURRENT_SOURCE_DIR}/JUCE")
 set(PATH_TO_CLAP_EXTENSIONS "${CMAKE_CURRENT_SOURCE_DIR}/clap-juce-extensions")
@@ -41,7 +50,7 @@ create_jucer_clap_target(
     MANUFACTURER_NAME "Giulio Zausa"
     MANUFACTURER_CODE GlZs
     PLUGIN_CODE RDPN
-    VERSION_STRING "1.0.0"
+    VERSION_STRING "${RDPIANO_VERSION}"
     CLAP_ID "com.GiulioZausa.rdpiano"
     CLAP_FEATURES instrument piano synthesizer stereo
     CLAP_MANUAL_URL "https://github.com/Timpanus/rdpiano"

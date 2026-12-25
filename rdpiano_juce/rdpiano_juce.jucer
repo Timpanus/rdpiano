@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
 <JUCERPROJECT id="DSwmeO" name="rdpiano" projectType="audioplug" useAppConfig="0"
+              version="2.0.0"
               addUsingNamespaceToJuceHeader="0" jucerFormatVersion="1" pluginCharacteristicsValue="pluginIsSynth,pluginWantsMidiIn"
               pluginManufacturerCode="GlZs" pluginCode="RDPN" cppLanguageStandard="20"
               pluginFormats="buildAU,buildAUv3,buildLV2,buildStandalone,buildVST3"
