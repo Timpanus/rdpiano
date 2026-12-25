@@ -9,6 +9,8 @@ on:
   # - merge a pull request that has the "release" label: the build of its
   #   merge commit on main publishes the release;
   # - Actions > RdPiano > Run workflow (on main).
+  # Each release is tagged v<version>, the version set in rdpiano_juce.jucer;
+  # raise it before releasing again.
   workflow_dispatch:
 
 env:
@@ -67,14 +69,15 @@ jobs:
       shell: bash
     - name: "Package"
       run: |
+           VERSION=$(sh rdpiano_juce/build/version.sh)
            mkdir -p dist
            D="$PWD/dist"
            C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
            cd rdpiano_juce/Builds/VisualStudio2022/x64/Release
-           7z a "$D/RdPiano-Windows-x64-VST3.zip" ./VST3/rdpiano_juce.vst3
-           7z a "$D/RdPiano-Windows-x64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
-           7z a "$D/RdPiano-Windows-x64-CLAP.zip" "$C"
-           7z a "$D/RdPiano-Windows-x64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
+           7z a "$D/RdPiano-$VERSION-Windows-x64-VST3.zip" ./VST3/rdpiano_juce.vst3
+           7z a "$D/RdPiano-$VERSION-Windows-x64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
+           7z a "$D/RdPiano-$VERSION-Windows-x64-CLAP.zip" "$C"
+           7z a "$D/RdPiano-$VERSION-Windows-x64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
       shell: bash
     - name: Upload Artifact
       uses: actions/upload-artifact@v7
@@ -134,14 +137,15 @@ jobs:
            clap_smoke.exe rdpiano_juce\build-clap\rdpiano_juce_artefacts\Release\rdpiano_juce.clap || exit /b 1
     - name: "Package"
       run: |
+           VERSION=$(sh rdpiano_juce/build/version.sh)
            mkdir -p dist
            D="$PWD/dist"
            C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
            cd rdpiano_juce/Builds/VisualStudio2022/ARM64/Release
-           7z a "$D/RdPiano-Windows-ARM64-VST3.zip" ./VST3/rdpiano_juce.vst3
-           7z a "$D/RdPiano-Windows-ARM64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
-           7z a "$D/RdPiano-Windows-ARM64-CLAP.zip" "$C"
-           7z a "$D/RdPiano-Windows-ARM64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
+           7z a "$D/RdPiano-$VERSION-Windows-ARM64-VST3.zip" ./VST3/rdpiano_juce.vst3
+           7z a "$D/RdPiano-$VERSION-Windows-ARM64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
+           7z a "$D/RdPiano-$VERSION-Windows-ARM64-CLAP.zip" "$C"
+           7z a "$D/RdPiano-$VERSION-Windows-ARM64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
       shell: bash
     - name: Upload Artifact
       uses: actions/upload-artifact@v7
@@ -182,17 +186,18 @@ jobs:
       shell: bash
     - name: "Package"
       run: |
+           VERSION=$(sh rdpiano_juce/build/version.sh)
            mkdir -p dist
            D="$PWD/dist"
            C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
            lipo -info "$C/Contents/MacOS/rdpiano_juce" || true
            cd rdpiano_juce/Builds/MacOSX/build/Release
            lipo -info rdpiano_juce.vst3/Contents/MacOS/rdpiano_juce || true
-           ditto -c -k --keepParent rdpiano_juce.vst3 "$D/RdPiano-macOS-Universal-VST3.zip"
-           ditto -c -k --keepParent rdpiano_juce.component "$D/RdPiano-macOS-Universal-AU.zip"
-           ditto -c -k --keepParent RdPiano.lv2 "$D/RdPiano-macOS-Universal-LV2.zip"  # (named after the plugin on macOS)
-           ditto -c -k --keepParent "$C" "$D/RdPiano-macOS-Universal-CLAP.zip"
-           ditto -c -k --keepParent rdpiano_juce.app "$D/RdPiano-macOS-Universal-Standalone-and-AUv3.zip"
+           ditto -c -k --keepParent rdpiano_juce.vst3 "$D/RdPiano-$VERSION-macOS-Universal-VST3.zip"
+           ditto -c -k --keepParent rdpiano_juce.component "$D/RdPiano-$VERSION-macOS-Universal-AU.zip"
+           ditto -c -k --keepParent RdPiano.lv2 "$D/RdPiano-$VERSION-macOS-Universal-LV2.zip"  # (named after the plugin on macOS)
+           ditto -c -k --keepParent "$C" "$D/RdPiano-$VERSION-macOS-Universal-CLAP.zip"
+           ditto -c -k --keepParent rdpiano_juce.app "$D/RdPiano-$VERSION-macOS-Universal-Standalone-and-AUv3.zip"
       shell: bash
     - name: Upload Artifact
       uses: actions/upload-artifact@v7
@@ -259,15 +264,16 @@ jobs:
         shell: bash
       - name: "Package"
         run: |
+          VERSION=$(sh rdpiano_juce/build/version.sh)
           mkdir -p dist
           D="$PWD/dist"
           A="${{ matrix.arch }}"
           C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
           cd rdpiano_juce/Builds/LinuxMakefile/build
-          zip -r -y "$D/RdPiano-Linux-$A-VST3.zip" rdpiano_juce.vst3
-          zip -r -y "$D/RdPiano-Linux-$A-LV2.zip" rdpiano_juce.lv2
-          zip -j "$D/RdPiano-Linux-$A-CLAP.zip" "$C"
-          zip "$D/RdPiano-Linux-$A-Standalone.zip" rdpiano_juce
+          zip -r -y "$D/RdPiano-$VERSION-Linux-$A-VST3.zip" rdpiano_juce.vst3
+          zip -r -y "$D/RdPiano-$VERSION-Linux-$A-LV2.zip" rdpiano_juce.lv2
+          zip -j "$D/RdPiano-$VERSION-Linux-$A-CLAP.zip" "$C"
+          zip "$D/RdPiano-$VERSION-Linux-$A-Standalone.zip" rdpiano_juce
         shell: bash
       - name: "Upload Artifacts"
         uses: actions/upload-artifact@v7
@@ -298,8 +304,8 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # Publishes every build as the "latest" pre-release (replacing the previous
-  # one), only if all builds and sound tests passed.
+  # Publishes every build as release v<version> (version from
+  # rdpiano_juce.jucer), only if all builds and sound tests passed.
   release:
     name: "Release"
     needs: [sound-regression, build-win, build-win-arm64, build-osx, build-linux, release-check]
@@ -315,6 +321,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            rdpiano_juce/rdpiano_juce.jucer
+            rdpiano_juce/build/version.sh
+          sparse-checkout-cone-mode: false
       - name: Retrieve artifacts
         uses: actions/download-artifact@v8
         with:
@@ -325,9 +337,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VERSION=$(sh rdpiano_juce/build/version.sh)
+          TAG="v$VERSION"
           ls -l dist
-          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" 2>/dev/null || true
-          gh release create latest dist/*.zip --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --prerelease --title "RdPiano Latest" \
-            --notes "Built from $GITHUB_SHA (JUCE $JUCE_VERSION). Windows (x64 and ARM64), macOS (universal: Apple Silicon and Intel) and Linux (x64 and ARM64); VST3, CLAP, LV2 and standalone, plus AU and AUv3 on macOS. See the README for installation."
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG has already been released. Raise the version in rdpiano_juce.jucer (Projucer: Project Settings > Project Version) before releasing again."
+            exit 1
+          fi
+          gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "RdPiano $VERSION" --generate-notes \
+            --notes "Windows (x64 and ARM64), macOS (universal: Apple Silicon and Intel) and Linux (x64 and ARM64); VST3, CLAP, LV2 and standalone, plus AU and AUv3 on macOS. Built with JUCE $JUCE_VERSION from $GITHUB_SHA. See the README for installation."
+          # the rolling "latest" pre-release used before versioned releases
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
