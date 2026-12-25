@@ -17,12 +17,12 @@ env:
 jobs:
   # Renders fixed MIDI through the emulator and effects and fails if the
   # output differs from librdpiano/test/golden.txt (see golden.cpp), once per
-  # sound-chip implementation. (The ARM64 build jobs run it too, with GCC and
-  # MSVC; the Linux x64 job with GCC.)
+  # sound-chip implementation. The Linux jobs run it too with GCC (x64: SSE2
+  # and AVX2; ARM64: Neon) and the Windows ARM64 job with MSVC (Neon).
   sound-regression:
     runs-on: windows-2022
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: "Build the sound-regression test"
       run: >
            clang++ -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS
@@ -37,30 +37,11 @@ jobs:
              ./golden.exe --roms roms --check librdpiano/test/golden.txt --simd $simd
            done
       shell: bash
-  # The same on ARM64 (Apple clang), where the sound chip runs on Neon.
-  sound-regression-arm64:
-    runs-on: macos-15
-    steps:
-    - uses: actions/checkout@v4
-    - name: "Build the sound-regression test"
-      run: >
-           clang++ -O2 -std=c++17 -ffp-contract=off
-           -I librdpiano/include -I rdpiano_juce/Source
-           librdpiano/test/golden.cpp librdpiano/src/mcu.cpp librdpiano/src/sound_chip.cpp
-           rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
-           -o golden
-      shell: bash
-    - name: "Compare the sound with the reference (scalar, Neon)"
-      run: |
-           for simd in scalar neon; do
-             ./golden --roms roms --check librdpiano/test/golden.txt --simd $simd
-           done
-      shell: bash
 
   build-win:
     runs-on: windows-2022
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         submodules: recursive
@@ -96,7 +77,7 @@ jobs:
            7z a "$D/RdPiano-Windows-x64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
       shell: bash
     - name: Upload Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: RdPiano-win
         path: dist/*.zip
@@ -106,7 +87,7 @@ jobs:
   build-win-arm64:
     runs-on: windows-11-arm
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         submodules: recursive
@@ -148,17 +129,19 @@ jobs:
            7z a "$D/RdPiano-Windows-ARM64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
       shell: bash
     - name: Upload Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: RdPiano-win-arm64
         path: dist/*.zip
 
   # Universal binaries (Apple Silicon and Intel), not signed with a
-  # Developer ID: macOS asks the user to allow them (see README).
+  # Developer ID: macOS asks the user to allow them (see README). Built on the
+  # Intel runner: GitHub's Apple Silicon runners are often short of capacity,
+  # and a release needs every job to finish.
   build-osx:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         submodules: recursive
@@ -197,7 +180,7 @@ jobs:
            ditto -c -k --keepParent rdpiano_juce.app "$D/RdPiano-macOS-Universal-Standalone-and-AUv3.zip"
       shell: bash
     - name: Upload Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: RdPiano-osx
         path: dist/*.zip
@@ -216,7 +199,7 @@ jobs:
             simd: scalar neon
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
@@ -272,7 +255,7 @@ jobs:
           zip "$D/RdPiano-Linux-$A-Standalone.zip" rdpiano_juce
         shell: bash
       - name: "Upload Artifacts"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RdPiano-linux-${{ matrix.arch }}
           path: dist/*.zip
@@ -304,11 +287,10 @@ jobs:
   # one), only if all builds and sound tests passed.
   release:
     name: "Release"
-    needs: [sound-regression, sound-regression-arm64, build-win, build-win-arm64, build-osx, build-linux, release-check]
+    needs: [sound-regression, build-win, build-win-arm64, build-osx, build-linux, release-check]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
       needs.sound-regression.result == 'success' &&
-      needs.sound-regression-arm64.result == 'success' &&
       needs.build-win.result == 'success' &&
       needs.build-win-arm64.result == 'success' &&
       needs.build-osx.result == 'success' &&
@@ -319,7 +301,7 @@ jobs:
       contents: write
     steps:
       - name: Retrieve artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: RdPiano-*
