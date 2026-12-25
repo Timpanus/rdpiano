@@ -190,7 +190,7 @@ jobs:
            lipo -info rdpiano_juce.vst3/Contents/MacOS/rdpiano_juce || true
            ditto -c -k --keepParent rdpiano_juce.vst3 "$D/RdPiano-macOS-Universal-VST3.zip"
            ditto -c -k --keepParent rdpiano_juce.component "$D/RdPiano-macOS-Universal-AU.zip"
-           ditto -c -k --keepParent rdpiano_juce.lv2 "$D/RdPiano-macOS-Universal-LV2.zip"
+           ditto -c -k --keepParent RdPiano.lv2 "$D/RdPiano-macOS-Universal-LV2.zip"  # (named after the plugin on macOS)
            ditto -c -k --keepParent "$C" "$D/RdPiano-macOS-Universal-CLAP.zip"
            ditto -c -k --keepParent rdpiano_juce.app "$D/RdPiano-macOS-Universal-Standalone-and-AUv3.zip"
       shell: bash
