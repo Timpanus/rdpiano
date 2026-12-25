@@ -52,7 +52,7 @@ Unzip and copy what is inside to:
 xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/rdpiano_juce.component
 ```
 
-Do the same for the other formats you install (`rdpiano_juce.vst3`, `rdpiano_juce.clap`, `rdpiano_juce.lv2`, `rdpiano_juce.app`).
+Do the same for the other formats you install (`rdpiano_juce.vst3`, `rdpiano_juce.clap`, `RdPiano.lv2`, `rdpiano_juce.app`).
 
 The download links further down are for the original project's builds, which don't include these changes.
 
