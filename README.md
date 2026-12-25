@@ -14,6 +14,7 @@ This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs an
 - **Host automation** of the volume and dial controls records properly.
 - **Optional patch levelling** ("Level Patches", off by default) evens out loudness across the 16 patches.
 - **MK-80 patches run on the MK-80's own firmware**, with its Punch, Tightness, Body, Brightness and Stretch controls.
+- **Real CPU-B timing.** The emulated CPU-B now runs at its real 2 MHz relative to the sound chip; before, it ran 3 to 5 times too fast, which cut short the firmware's fade when it steals a voice, so dense pedalled passages clicked.
 - **Lower CPU load.** The sound chip's emulation, about three quarters of the work, uses SIMD: SSE2 or AVX2 (chosen at run time) on x86, where it runs 2–4.5 times faster, and Neon on ARM. The output is identical to the plain C++ version.
 - **Builds for more platforms and formats:** Windows and Linux on x64 and ARM64, and macOS (one universal build for Apple Silicon and Intel), as VST3, CLAP, LV2 and standalone, plus AU and AUv3 on macOS. Built with JUCE 8.0.15; CLAP through [clap-juce-extensions](https://github.com/free-audio/clap-juce-extensions).
 - **Tests:** a stuck-note harness, and a sound-regression test that runs in CI for every implementation of the sound chip.

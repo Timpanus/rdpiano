@@ -118,9 +118,16 @@ so the pedal state is re-sent after one if the pedal is still down.
   sample was also wrapped to 16 bits instead of clamped, and the main loop
   spun a core at 100 %.
 
-`Mcu::cycle_accurate` (off by default) runs the CPU for its real cycle budget
-per sample instead of a fixed instruction count. It made no difference in the
-tests, so the plugin keeps the original timing.
+`Mcu::cycle_accurate` runs the CPU for its real cycle budget per sample (100
+cycles of the 2 MHz HD63701 per 20 kHz sample) instead of the original fixed
+count of 100 instructions, which ran the firmware 3 to 5 times too fast for
+the sound chip. It is the default since 2.0.1: with the original timing the
+firmware's fade before a voice steal (routine ZECAB) timed out after about
+0.3 ms, so steals of loud voices clicked; with the real timing it lasts 0.8
+to 4 ms (Schubert Op. 90 No. 3 on E-Piano 1: 57 sharp discontinuities in the
+raw output before, 6 after, for the same 2,000 steals). The MK-80 firmware's
+timer, which counts CPU cycles, now also keeps real time against the audio.
+`stuck_notes --fast-cpu` selects the original timing.
 
 ## Real-time safety and transitions
 

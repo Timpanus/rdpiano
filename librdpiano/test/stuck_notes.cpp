@@ -27,7 +27,8 @@
 //   --scope T0 T1   print every voice (key:level/flags) every 10 ms
 //   --dedupe-pedal  pass only sustain-pedal state changes (diagnostic; the
 //                   emulator now does this itself)
-//   --cycles        cycle-accurate CPU timing (Mcu::cycle_accurate)
+//   --fast-cpu      the original CPU timing: a fixed instruction count per
+//                   sample instead of the real cycle budget (Mcu::cycle_accurate)
 //   --dump-raw F    write the emulator output (int32 samples) to F
 //   --timing-log F  log MIDI note-on delivery, command interrupts and the
 //                   firmware's first attack write, with times
@@ -72,7 +73,7 @@
 // ROM loading
 
 static std::string g_romDir = "roms";
-static bool g_cycles = false;  // --cycles: cycle-accurate CPU timing
+static bool g_cycles = true;  // cycle-accurate CPU timing (--fast-cpu: off)
 
 static std::vector<u8> loadRom(const char *name, size_t len) {
   std::string path = g_romDir + "/" + name;
@@ -1371,7 +1372,8 @@ int main(int argc, char **argv) {
     else if (a == "--patch") o.patch = atoi(next()) & 15;
     else if (a == "--wild") { o.fuzz.wild = true; o.fuzz.lo = 0; o.fuzz.hi = 127; }
     else if (a == "--host-events") o.fuzz.hostEvents = true;
-    else if (a == "--cycles") g_cycles = true;
+    else if (a == "--cycles") g_cycles = true;  // (the default)
+    else if (a == "--fast-cpu") g_cycles = false;
     else if (a == "--trace-voice") o.traceVoice = atoi(next());
     else if (a == "--trace-from") o.traceFrom = atof(next());
     else {
