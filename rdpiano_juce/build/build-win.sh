@@ -21,10 +21,11 @@ echo "$MSBUILD_EXE"
 # so look for those.)
 VS_DIR=$("$VS_WHERE" -latest -property installationPath | tr -d '\r')
 VS_DIR=$(cygpath -u "$VS_DIR" 2>/dev/null || echo "$VS_DIR")
-if [ "$ARCH" = "ARM64" ]; then CL_DIR=bin/HostARM64/arm64; else CL_DIR=bin/Hostx64/x64; fi
+# (the VST3 manifest helper is built as 32-bit x86, the rest natively)
+if [ "$ARCH" = "ARM64" ]; then HOST_BIN=bin/HostARM64; NATIVE=arm64; else HOST_BIN=bin/Hostx64; NATIVE=x64; fi
 HAS_V143=""
 for d in "$VS_DIR"/VC/Tools/MSVC/14.3* "$VS_DIR"/VC/Tools/MSVC/14.4*; do
-  [ -f "$d/$CL_DIR/cl.exe" ] && HAS_V143=yes
+  [ -f "$d/$HOST_BIN/$NATIVE/cl.exe" ] && [ -f "$d/$HOST_BIN/x86/cl.exe" ] && HAS_V143=yes
 done
 TOOLSETS=""
 for d in "$VS_DIR"/MSBuild/Microsoft/VC/v*/Platforms/"$ARCH"/PlatformToolsets/v1*; do

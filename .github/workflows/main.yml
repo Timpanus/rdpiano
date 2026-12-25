@@ -99,8 +99,23 @@ jobs:
       shell: bash
       env:
         OS: windows
+    # JUCE's LV2 and VST3 post-build steps run the freshly built ARM64 plugin,
+    # which needs the ARM64 Visual C++ runtime.
+    - name: "Install the ARM64 Visual C++ runtime"
+      run: |
+           Invoke-WebRequest https://aka.ms/vs/17/release/vc_redist.arm64.exe -OutFile vc_redist.arm64.exe
+           Start-Process -Wait -FilePath .\vc_redist.arm64.exe -ArgumentList '/install','/quiet','/norestart'
+      shell: pwsh
     - name: "Build RdPiano"
       run: ARCH=ARM64 sh -ex ./rdpiano_juce/build/build-win.sh
+      shell: bash
+    - name: "Diagnostics (on failure)"
+      if: failure()
+      run: |
+           cd rdpiano_juce/Builds/VisualStudio2022/ARM64/Release || exit 0
+           ls -R . | grep -i "\.exe$\|\.dll$\|\.vst3$" || true
+           "./LV2 Manifest Helper/juce_lv2_helper.exe" "./LV2 Plugin/rdpiano_juce.lv2/rdpiano_juce.dll"; echo "LV2 helper exit code $?"
+           ls -l /c/Windows/System32/vcruntime140*.dll /c/Windows/System32/msvcp140.dll || true
       shell: bash
     - name: "Build the CLAP"
       run: >
