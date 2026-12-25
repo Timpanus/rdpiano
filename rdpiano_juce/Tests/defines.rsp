@@ -2,12 +2,13 @@
 /DWIN32
 /D_WINDOWS
 /DNDEBUG
-/DJUCE_PROJUCER_VERSION=0x80001
+/DJUCE_PROJUCER_VERSION=0x8000f
 /DJUCE_MODULE_AVAILABLE_juce_audio_basics=1
 /DJUCE_MODULE_AVAILABLE_juce_audio_devices=1
 /DJUCE_MODULE_AVAILABLE_juce_audio_formats=1
 /DJUCE_MODULE_AVAILABLE_juce_audio_plugin_client=1
 /DJUCE_MODULE_AVAILABLE_juce_audio_processors=1
+/DJUCE_MODULE_AVAILABLE_juce_audio_processors_headless=1
 /DJUCE_MODULE_AVAILABLE_juce_audio_utils=1
 /DJUCE_MODULE_AVAILABLE_juce_core=1
 /DJUCE_MODULE_AVAILABLE_juce_data_structures=1
@@ -17,7 +18,6 @@
 /DJUCE_MODULE_AVAILABLE_juce_gui_basics=1
 /DJUCE_MODULE_AVAILABLE_juce_gui_extra=1
 /DJUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
-/DJUCE_JACK=1
 /DJUCE_VST3_CAN_REPLACE_VST2=0
 /DJUCE_USE_CURL=0
 /DJUCE_STRICT_REFCOUNTEDPOINTER=1
@@ -49,6 +49,7 @@
 /D"JucePlugin_VersionString=\"1.0.0\""
 /DJucePlugin_VSTUniqueID=JucePlugin_PluginCode
 /DJucePlugin_VSTCategory=kPlugCategSynth
+/DJucePlugin_LV2PluginClass=InstrumentPlugin
 /D"JucePlugin_Vst3Category=\"Instrument|Synth\""
 /DJucePlugin_AUMainType='aumu'
 /DJucePlugin_AUSubType=JucePlugin_PluginCode

@@ -5,7 +5,8 @@ ROOT=$(cd "$(dirname "$0")/.."; pwd)
 
 VS_WHERE="C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
   
-MSBUILD_EXE=$("$VS_WHERE" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe")
+# the 64-bit MSBuild: JUCE's LV2 post-build step refuses "x86" hosts
+MSBUILD_EXE=$("$VS_WHERE" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\amd64\MSBuild.exe" | head -n 1)
 echo $MSBUILD_EXE
 
 cd "$ROOT/Builds/VisualStudio2022"

@@ -15,9 +15,39 @@ This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs an
 - **Optional patch levelling** ("Level Patches", off by default) evens out loudness across the 16 patches.
 - **MK-80 patches run on the MK-80's own firmware**, with its Punch, Tightness, Body, Brightness and Stretch controls.
 - **Lower CPU load.** The sound chip's emulation, about three quarters of the work, uses SIMD: SSE2 or AVX2 (chosen at run time) on x86, where it runs 2–4.5 times faster, and Neon on ARM. The output is identical to the plain C++ version.
-- **Tests:** a stuck-note harness, and a sound-regression test that runs in CI.
+- **Builds for more platforms and formats:** Windows x64, macOS (one universal build for Apple Silicon and Intel) and Linux x64, as VST3, LV2 and standalone, plus AU and AUv3 on macOS. Built with JUCE 8.0.15.
+- **Tests:** a stuck-note harness, and a sound-regression test that runs in CI for every implementation of the sound chip.
 
-Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis works, derived from the firmware and ROMs: [docs/sa_synthesis.md](docs/sa_synthesis.md). The download links below are for the original project's builds, which don't include these changes.
+Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis works, derived from the firmware and ROMs: [docs/sa_synthesis.md](docs/sa_synthesis.md).
+
+## Downloads (this fork)
+
+All builds are on the [latest release](https://github.com/Timpanus/rdpiano/releases/tag/latest) page. Unzip the file and copy what is inside to the folder shown.
+
+| Platform | Format | File | Install to |
+|---|---|---|---|
+| Windows x64 | VST3 | `RdPiano-Windows-x64-VST3.zip` | `C:\Program Files\Common Files\VST3` |
+| | LV2 | `RdPiano-Windows-x64-LV2.zip` | `%APPDATA%\LV2` |
+| | Standalone | `RdPiano-Windows-x64-Standalone.zip` | anywhere |
+| macOS (Apple Silicon and Intel) | VST3 | `RdPiano-macOS-Universal-VST3.zip` | `~/Library/Audio/Plug-Ins/VST3` |
+| | AU | `RdPiano-macOS-Universal-AU.zip` | `~/Library/Audio/Plug-Ins/Components` |
+| | LV2 | `RdPiano-macOS-Universal-LV2.zip` | `~/Library/Audio/Plug-Ins/LV2` |
+| | Standalone and AUv3 | `RdPiano-macOS-Universal-Standalone-and-AUv3.zip` | `/Applications` (the AUv3 is inside the app) |
+| Linux x64 | VST3 | `RdPiano-Linux-x64-VST3.zip` | `~/.vst3` |
+| | LV2 | `RdPiano-Linux-x64-LV2.zip` | `~/.lv2` |
+| | Standalone | `RdPiano-Linux-x64-Standalone.zip` | anywhere |
+
+**Windows:** if the plugin does not load, install the [Visual C++ 2015–2022 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+**macOS:** the builds are not signed with an Apple Developer ID, so macOS blocks them at first. After copying, clear the quarantine flag in Terminal, for example for the AU:
+
+```
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/rdpiano_juce.component
+```
+
+Do the same for the other formats you install (`rdpiano_juce.vst3`, `rdpiano_juce.lv2`, `rdpiano_juce.app`).
+
+The download links further down are for the original project's builds, which don't include these changes.
 
 # IMPORTANT NOTE
 
@@ -55,17 +85,21 @@ More info on this guide: https://www.osirisguitar.com/2020/04/01/how-to-make-uns
 
 ## Content
 
-- **rdpiano_juce**: a plugin (VSTi/AU) version of the emulator, to be used with DAWs
+- **rdpiano_juce**: a plugin (VST3/AU/LV2/standalone) version of the emulator, to be used with DAWs
 - **librdpiano**: a dependency-free version of the emulator, to be used as a library in other software, also builds a test standalone app with SDL
 - **re_stuff**: tooling used during the reverse engineering process, mostly for educational purposes
 
 ## Building
 
 - Clone the repository
-- Download [Projucer](https://juce.com/download/)
+- Clone [JUCE 8.0.15](https://github.com/juce-framework/JUCE/releases/tag/8.0.15) into `rdpiano_juce/JUCE`, and use the Projucer of the same version (`rdpiano_juce/build/download-projucer.sh` fetches it)
 - Open with Projucer rdpiano_juce/rdpiano_juce.jucer
 - Generate the version you need (Visual Studio for Windows, iOS, MacOS, Linux Makefile)
 - use your IDE of choice (Visual Studio/XCode) or `make` to build
+
+`rdpiano_juce/build/build-win.sh`, `build-osx.sh` and `build-linux.sh` do all of this, as CI does.
+
+In this fork, releases are published by CI as the `latest` release, never automatically on a plain push: either merge a pull request that has the `release` label, or run the workflow by hand (Actions > RdPiano > Run workflow, on `main`). A release is only published if every build and sound test passes.
 
 ## Acknowledgements
 
