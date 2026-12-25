@@ -5,6 +5,8 @@
 //
 //   golden --roms DIR --check librdpiano/test/golden.txt   (exit 1 on change)
 //   golden --roms DIR --update librdpiano/test/golden.txt  (accept the change)
+//   --simd scalar|sse2|avx2|neon  tests one sound-chip implementation (all
+//   must give the same hashes; the default is the fastest available)
 //
 // Build (from the repository root):
 //   clang++ -O2 -std=c++17 -I librdpiano/include -I rdpiano_juce/Source
@@ -265,8 +267,24 @@ int main(int argc, char **argv) {
     if (a == "--roms" && i + 1 < argc) g_roms = argv[++i];
     else if (a == "--check" && i + 1 < argc) checkPath = argv[++i];
     else if (a == "--update" && i + 1 < argc) updatePath = argv[++i];
+    else if (a == "--simd" && i + 1 < argc) {
+      // sound-chip implementation: auto (default), scalar, sse2, avx2, neon
+      std::string name = argv[++i];
+      bool ok = false;
+      for (auto s : {SoundChip::Simd::Auto, SoundChip::Simd::Scalar, SoundChip::Simd::SSE2,
+                     SoundChip::Simd::AVX2, SoundChip::Simd::Neon})
+        if (name == SoundChip::simd_name(s)) ok = SoundChip::set_default_simd(s);
+      if (!ok) {
+        fprintf(stderr, "sound-chip implementation '%s' is not available here\n", name.c_str());
+        return 2;
+      }
+    }
   }
   Sounds snd;
+  {
+    auto probe = std::make_unique<SoundChip>(snd.ic[0].data(), snd.ic[1].data(), snd.ic[2].data());
+    printf("sound chip: %s\n", SoundChip::simd_name(probe->simd()));
+  }
   std::vector<std::pair<std::string, uint64_t>> results;
   auto add = [&](const std::string &name, Run &r) { results.push_back({name, r.hash}); };
   // (each Run holds the chorus model's 256 KB delay memory: on the heap)

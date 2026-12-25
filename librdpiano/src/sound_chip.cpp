@@ -3,8 +3,34 @@
 #include <cmath>
 #include <vector>
 
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#define RD_X86 1
+#include <immintrin.h>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define RD_SSE2 1
+#endif
+#if !defined(_M_ARM64EC)
+#define RD_AVX2 1
+#endif
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define RD_NEON 1
+#include <arm_neon.h>
+#endif
+
+// GCC and clang compile AVX2 code only in functions marked for it (MSVC
+// takes the intrinsics anywhere); it runs only after a CPU check.
+#if defined(__GNUC__) || defined(__clang__)
+#define RD_TARGET_AVX2 __attribute__((target("avx2")))
+#else
+#define RD_TARGET_AVX2
+#endif
+
+// update() implementation that new chips start with
+static SoundChip::Simd g_default_simd = SoundChip::Simd::Auto;
+
 // LUT for the address speed
-static constexpr uint32_t env_table[] = {
+alignas(32) static const uint32_t env_table[256] = {
     0x000000, 0x000023, 0x000026, 0x000029, 0x00002d, 0x000031, 0x000036,
     0x00003b, 0x000040, 0x000046, 0x00004c, 0x000052, 0x00005a, 0x000062,
     0x00006c, 0x000076, 0x000080, 0x00008c, 0x000098, 0x0000a4, 0x0000b4,
@@ -44,7 +70,7 @@ static constexpr uint32_t env_table[] = {
     0x097fff, 0x077fff, 0x04ffff, 0x027fff};
 
 // LUT for bits 5/6/7/8 of the subphase
-static constexpr uint16_t addr_table[] = {0x1e0, 0x080, 0x060, 0x04d, 0x040, 0x036, 0x02d, 0x026,
+alignas(32) static const uint32_t addr_table[16] = {0x1e0, 0x080, 0x060, 0x04d, 0x040, 0x036, 0x02d, 0x026,
                                           0x020, 0x01b, 0x016, 0x011, 0x00d, 0x00a, 0x006, 0x003};
 
 #define UNSCRAMBLE_ADDR_WAVE(i) \
@@ -162,6 +188,14 @@ SoundChip::SoundChip(const u8 *temp_ic5, const u8 *temp_ic6, const u8 *temp_ic7)
             result_b4 << 4 | result_b3 << 3 | result_b2 << 2 | result_b1 << 1 | result_b0 << 0;
         samples_exp_table[i] = result;
     }
+    samples_exp_table[0x8000] = samples_exp_table[0x8001] = 0;
+
+    // (pitch registers start at 0)
+    for (unsigned i = 0; i < NUM_LANES; i++)
+        m_lanes.phase_inc[i] = phase_exp_table[0];
+
+    if (!set_simd(g_default_simd))
+        set_simd(Simd::Auto);
 }
 
 u8 SoundChip::read(size_t offset)
@@ -171,9 +205,9 @@ u8 SoundChip::read(size_t offset)
 
 void SoundChip::write(size_t offset, u8 data)
 {
-    uint8_t voiceI = offset / 0x100;
-    uint8_t partI = offset % 0x100 / 0x10;
-    uint8_t field = offset % 8;
+    unsigned voiceI = (unsigned)(offset / 0x100);
+    unsigned partI = (unsigned)(offset % 0x100 / 0x10);
+    unsigned field = (unsigned)(offset % 8);
 
     if (voiceI >= NUM_VOICES || partI >= PARTS_PER_VOICE_MEM || field >= 8)
     {
@@ -181,181 +215,355 @@ void SoundChip::write(size_t offset, u8 data)
         return;
     }
 
-    SA_Part &part = m_parts[voiceI][partI];
-
     // flags seems to be common for all parts?
     if (field == 0x6)
     {
-        m_parts[voiceI][0].flags_0 = data & 1;
-        m_parts[voiceI][0].flags_1 = (data >> 1) & 1;
+        for (unsigned p = 0; p < PARTS_PER_VOICE; p++)
+        {
+            m_lanes.flags_0_mask[voiceI * PARTS_PER_VOICE + p] = (data & 1) ? 0xffffffffu : 0;
+            m_lanes.flags_1_mask[voiceI * PARTS_PER_VOICE + p] = (data & 2) ? 0xffffffffu : 0;
+        }
+        return;
     }
-    else if (field == 0x0)
+    // (parts 10 to 15 of a voice's register memory do not sound)
+    if (partI >= PARTS_PER_VOICE)
+        return;
+    const unsigned lane = voiceI * PARTS_PER_VOICE + partI;
+
+    if (field == 0x0 || field == 0x1)
     {
-        part.pitch_lut_i &= 0x00FF;
-        part.pitch_lut_i |= data << 8;
-    }
-    else if (field == 0x1)
-    {
-        part.pitch_lut_i &= 0xFF00;
-        part.pitch_lut_i |= data;
+        uint16_t &pitch = m_pitch[lane];
+        pitch = field == 0x0 ? (uint16_t)((pitch & 0x00FF) | (data << 8)) : (uint16_t)((pitch & 0xFF00) | data);
+        m_lanes.phase_inc[lane] = phase_exp_table[pitch];
+        m_lanes.pitch_hi_mask[lane] = (pitch & 0xC000) == 0xC000 ? 0xffffffffu : 0;
     }
     else if (field == 0x2)
-        part.wave_addr_loop = data;
+        m_lanes.wave_addr_loop[lane] = data;
     else if (field == 0x3)
-        part.wave_addr_high = data;
+        m_lanes.wave_addr_high[lane] = data;
     else if (field == 0x4)
-        part.env_dest = data;
+        m_lanes.env_dest[lane] = data;
     else if (field == 0x5)
-        part.env_speed = data;
+        m_lanes.env_speed[lane] = data;
     else if (field == 0x7)
-        part.env_offset = data;
+        m_lanes.env_offset[lane] = data;
+}
+
+// ---------------------------------------------------------------------------
+// update(): the same kernel (sound_chip_kernel.inc) for each instruction set
+
+// Portable: one part at a time.
+namespace sa_scalar {
+#define KFN
+typedef uint32_t V;
+static const unsigned W = 1;
+static inline V load(const uint32_t *p) { return *p; }
+static inline void store(uint32_t *p, V v) { *p = v; }
+static inline V set1(uint32_t v) { return v; }
+static inline V add(V a, V b) { return a + b; }
+static inline V sub(V a, V b) { return a - b; }
+static inline V and_(V a, V b) { return a & b; }
+static inline V or_(V a, V b) { return a | b; }
+static inline V xor_(V a, V b) { return a ^ b; }
+static inline V andnot(V a, V b) { return ~a & b; }
+template <int n> static inline V srl(V a) { return a >> n; }
+template <int n> static inline V sll(V a) { return a << n; }
+static inline V eq(V a, V b) { return a == b ? 0xffffffffu : 0; }
+static inline V gt(V a, V b) { return (int32_t)a > (int32_t)b ? 0xffffffffu : 0; }
+static inline V sel(V m, V a, V b) { return (m & a) | (~m & b); }
+static inline unsigned lanes(V m) { return m & 1; }
+static inline V gather32(const uint32_t *t, V i) { return t[i]; }
+static inline V gather16(const uint16_t *t, V i) { return t[i]; }
+static inline void gather_wave(const SoundChip::WaveSample *w, V addr, V &w0, V &w1)
+{
+    w0 = w[addr].exp | (uint32_t)w[addr].delta << 16;
+    w1 = w[addr].exp_sign | (uint32_t)w[addr].delta_sign << 8;
+}
+static inline s32 hsum(V a) { return (s32)a; }
+#include "sound_chip_kernel.inc"
+#undef KFN
+}
+
+#if RD_SSE2
+// SSE2 (every x86-64 CPU): 4 parts at a time; table lookups one by one.
+namespace sa_sse2 {
+#define KFN
+typedef __m128i V;
+static const unsigned W = 4;
+static inline V load(const uint32_t *p) { return _mm_loadu_si128((const __m128i *)p); }
+static inline void store(uint32_t *p, V v) { _mm_storeu_si128((__m128i *)p, v); }
+static inline V set1(uint32_t v) { return _mm_set1_epi32((int)v); }
+static inline V add(V a, V b) { return _mm_add_epi32(a, b); }
+static inline V sub(V a, V b) { return _mm_sub_epi32(a, b); }
+static inline V and_(V a, V b) { return _mm_and_si128(a, b); }
+static inline V or_(V a, V b) { return _mm_or_si128(a, b); }
+static inline V xor_(V a, V b) { return _mm_xor_si128(a, b); }
+static inline V andnot(V a, V b) { return _mm_andnot_si128(a, b); }
+template <int n> static inline V srl(V a) { return _mm_srli_epi32(a, n); }
+template <int n> static inline V sll(V a) { return _mm_slli_epi32(a, n); }
+static inline V eq(V a, V b) { return _mm_cmpeq_epi32(a, b); }
+static inline V gt(V a, V b) { return _mm_cmpgt_epi32(a, b); }
+static inline V sel(V m, V a, V b) { return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)); }
+static inline unsigned lanes(V m) { return (unsigned)_mm_movemask_ps(_mm_castsi128_ps(m)); }
+static inline V gather32(const uint32_t *t, V idx)
+{
+    alignas(16) uint32_t i[4];
+    _mm_store_si128((__m128i *)i, idx);
+    return _mm_set_epi32((int)t[i[3]], (int)t[i[2]], (int)t[i[1]], (int)t[i[0]]);
+}
+static inline V gather16(const uint16_t *t, V idx)
+{
+    alignas(16) uint32_t i[4];
+    _mm_store_si128((__m128i *)i, idx);
+    return _mm_set_epi32(t[i[3]], t[i[2]], t[i[1]], t[i[0]]);
+}
+static inline void gather_wave(const SoundChip::WaveSample *w, V addr, V &w0, V &w1)
+{
+    alignas(16) uint32_t a[4];
+    _mm_store_si128((__m128i *)a, addr);
+    const SoundChip::WaveSample &s0 = w[a[0]], &s1 = w[a[1]], &s2 = w[a[2]], &s3 = w[a[3]];
+    w0 = _mm_set_epi32((int)(s3.exp | (uint32_t)s3.delta << 16), (int)(s2.exp | (uint32_t)s2.delta << 16),
+                       (int)(s1.exp | (uint32_t)s1.delta << 16), (int)(s0.exp | (uint32_t)s0.delta << 16));
+    w1 = _mm_set_epi32(s3.exp_sign | s3.delta_sign << 8, s2.exp_sign | s2.delta_sign << 8,
+                       s1.exp_sign | s1.delta_sign << 8, s0.exp_sign | s0.delta_sign << 8);
+}
+static inline s32 hsum(V a)
+{
+    a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4e));
+    a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0xb1));
+    return _mm_cvtsi128_si32(a);
+}
+#include "sound_chip_kernel.inc"
+#undef KFN
+}
+#endif
+
+#if RD_AVX2
+// AVX2 (most x86 CPUs since 2013, checked at run time): 8 parts at a time,
+// table lookups with gather instructions.
+namespace sa_avx2 {
+#define KFN RD_TARGET_AVX2
+typedef __m256i V;
+static const unsigned W = 8;
+KFN static inline V load(const uint32_t *p) { return _mm256_loadu_si256((const __m256i *)p); }
+KFN static inline void store(uint32_t *p, V v) { _mm256_storeu_si256((__m256i *)p, v); }
+KFN static inline V set1(uint32_t v) { return _mm256_set1_epi32((int)v); }
+KFN static inline V add(V a, V b) { return _mm256_add_epi32(a, b); }
+KFN static inline V sub(V a, V b) { return _mm256_sub_epi32(a, b); }
+KFN static inline V and_(V a, V b) { return _mm256_and_si256(a, b); }
+KFN static inline V or_(V a, V b) { return _mm256_or_si256(a, b); }
+KFN static inline V xor_(V a, V b) { return _mm256_xor_si256(a, b); }
+KFN static inline V andnot(V a, V b) { return _mm256_andnot_si256(a, b); }
+template <int n> KFN static inline V srl(V a) { return _mm256_srli_epi32(a, n); }
+template <int n> KFN static inline V sll(V a) { return _mm256_slli_epi32(a, n); }
+KFN static inline V eq(V a, V b) { return _mm256_cmpeq_epi32(a, b); }
+KFN static inline V gt(V a, V b) { return _mm256_cmpgt_epi32(a, b); }
+KFN static inline V sel(V m, V a, V b) { return _mm256_blendv_epi8(b, a, m); }
+KFN static inline unsigned lanes(V m) { return (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(m)); }
+KFN static inline V gather32(const uint32_t *t, V idx) { return _mm256_i32gather_epi32((const int *)t, idx, 4); }
+// (reads 32 bits at each 16-bit entry: the table has 2 spare entries)
+KFN static inline V gather16(const uint16_t *t, V idx)
+{
+    return _mm256_and_si256(_mm256_i32gather_epi32((const int *)t, idx, 2), _mm256_set1_epi32(0xffff));
+}
+// (x86 is little-endian: the first word of a WaveSample is exp | delta << 16)
+KFN static inline void gather_wave(const SoundChip::WaveSample *w, V addr, V &w0, V &w1)
+{
+    const int *base = (const int *)w;
+    V idx = _mm256_slli_epi32(addr, 1);
+    w0 = _mm256_i32gather_epi32(base, idx, 4);
+    w1 = _mm256_i32gather_epi32(base + 1, idx, 4);
+}
+KFN static inline s32 hsum(V a)
+{
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    return _mm_cvtsi128_si32(s);
+}
+#include "sound_chip_kernel.inc"
+#undef KFN
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static void cpuid(unsigned leaf, unsigned subleaf, unsigned r[4])
+{
+    int x[4];
+    __cpuidex(x, (int)leaf, (int)subleaf);
+    for (int i = 0; i < 4; i++)
+        r[i] = (unsigned)x[i];
+}
+static unsigned long long xgetbv0() { return _xgetbv(0); }
+#else
+static void cpuid(unsigned leaf, unsigned subleaf, unsigned r[4])
+{
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(subleaf));
+}
+static unsigned long long xgetbv0()
+{
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long)hi << 32) | lo;
+}
+#endif
+
+// AVX2 in the CPU, and the OS saving the YMM registers
+static bool cpu_has_avx2()
+{
+    static const bool has = [] {
+        unsigned r[4];
+        cpuid(0, 0, r);
+        if (r[0] < 7)
+            return false;
+        cpuid(1, 0, r);
+        const bool osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+        if (!osxsave || !avx || (xgetbv0() & 6) != 6)
+            return false;
+        cpuid(7, 0, r);
+        return ((r[1] >> 5) & 1) != 0;
+    }();
+    return has;
+}
+#endif
+
+#if RD_NEON
+// Neon (every ARM64 CPU): 4 parts at a time; table lookups one by one.
+namespace sa_neon {
+#define KFN
+typedef uint32x4_t V;
+static const unsigned W = 4;
+static inline V load(const uint32_t *p) { return vld1q_u32(p); }
+static inline void store(uint32_t *p, V v) { vst1q_u32(p, v); }
+static inline V set1(uint32_t v) { return vdupq_n_u32(v); }
+static inline V add(V a, V b) { return vaddq_u32(a, b); }
+static inline V sub(V a, V b) { return vsubq_u32(a, b); }
+static inline V and_(V a, V b) { return vandq_u32(a, b); }
+static inline V or_(V a, V b) { return vorrq_u32(a, b); }
+static inline V xor_(V a, V b) { return veorq_u32(a, b); }
+static inline V andnot(V a, V b) { return vbicq_u32(b, a); }
+template <int n> static inline V srl(V a) { return vshrq_n_u32(a, n); }
+template <int n> static inline V sll(V a) { return vshlq_n_u32(a, n); }
+static inline V eq(V a, V b) { return vceqq_u32(a, b); }
+static inline V gt(V a, V b) { return vcgtq_s32(vreinterpretq_s32_u32(a), vreinterpretq_s32_u32(b)); }
+static inline V sel(V m, V a, V b) { return vbslq_u32(m, a, b); }
+static inline unsigned lanes(V m)
+{
+    static const uint32_t bit[4] = {1, 2, 4, 8};
+    return vaddvq_u32(vandq_u32(m, vld1q_u32(bit)));
+}
+static inline V gather32(const uint32_t *t, V idx)
+{
+    uint32_t i[4];
+    vst1q_u32(i, idx);
+    const uint32_t r[4] = {t[i[0]], t[i[1]], t[i[2]], t[i[3]]};
+    return vld1q_u32(r);
+}
+static inline V gather16(const uint16_t *t, V idx)
+{
+    uint32_t i[4];
+    vst1q_u32(i, idx);
+    const uint32_t r[4] = {t[i[0]], t[i[1]], t[i[2]], t[i[3]]};
+    return vld1q_u32(r);
+}
+static inline void gather_wave(const SoundChip::WaveSample *w, V addr, V &w0, V &w1)
+{
+    uint32_t a[4], r0[4], r1[4];
+    vst1q_u32(a, addr);
+    for (int k = 0; k < 4; k++)
+    {
+        const SoundChip::WaveSample &s = w[a[k]];
+        r0[k] = s.exp | (uint32_t)s.delta << 16;
+        r1[k] = s.exp_sign | (uint32_t)s.delta_sign << 8;
+    }
+    w0 = vld1q_u32(r0);
+    w1 = vld1q_u32(r1);
+}
+static inline s32 hsum(V a) { return (s32)vaddvq_u32(a); }
+#include "sound_chip_kernel.inc"
+#undef KFN
+}
+#endif
+
+static SoundChip::Kernel kernel_for(SoundChip::Simd s)
+{
+    switch (s)
+    {
+    case SoundChip::Simd::Scalar:
+        return sa_scalar::update;
+#if RD_SSE2
+    case SoundChip::Simd::SSE2:
+        return sa_sse2::update;
+#endif
+#if RD_AVX2
+    case SoundChip::Simd::AVX2:
+        return cpu_has_avx2() ? sa_avx2::update : nullptr;
+#endif
+#if RD_NEON
+    case SoundChip::Simd::Neon:
+        return sa_neon::update;
+#endif
+    default:
+        return nullptr;
+    }
+}
+
+static SoundChip::Simd best_simd()
+{
+    for (SoundChip::Simd s : {SoundChip::Simd::AVX2, SoundChip::Simd::SSE2, SoundChip::Simd::Neon})
+        if (kernel_for(s))
+            return s;
+    return SoundChip::Simd::Scalar;
+}
+
+bool SoundChip::simd_available(Simd s)
+{
+    return s == Simd::Auto || kernel_for(s) != nullptr;
+}
+
+const char *SoundChip::simd_name(Simd s)
+{
+    switch (s)
+    {
+    case Simd::Auto: return "auto";
+    case Simd::Scalar: return "scalar";
+    case Simd::SSE2: return "sse2";
+    case Simd::AVX2: return "avx2";
+    case Simd::Neon: return "neon";
+    }
+    return "?";
+}
+
+bool SoundChip::set_simd(Simd s)
+{
+    if (s == Simd::Auto)
+        s = best_simd();
+    Kernel k = kernel_for(s);
+    if (!k)
+        return false;
+    m_kernel = k;
+    m_simd = s;
+    return true;
+}
+
+bool SoundChip::set_default_simd(Simd s)
+{
+    if (!simd_available(s))
+        return false;
+    g_default_simd = s;
+    return true;
 }
 
 s32 SoundChip::update()
 {
-    s32 result = 0;
-    
-    for (size_t voiceI = 0; voiceI < NUM_VOICES; voiceI++)
+    int irq_lane;
+    s32 result = m_kernel(m_lanes, samples_exp_table, wave->s, &irq_lane);
+
+    if (irq_lane >= 0 && !m_irq_triggered)
     {
-        SA_Part &partFlags = m_parts[voiceI][0];
-        for (size_t partI = 0; partI < PARTS_PER_VOICE; partI++)
-        {
-            SA_Part &part = m_parts[voiceI][partI];
-
-            // hack for performance
-            // (only for parts that are also stopped: a part whose envelope
-            // just reached 0 must keep raising its end-of-envelope IRQ until
-            // the CPU services it, otherwise a lost IRQ leaves the firmware
-            // counting the voice as active forever)
-            if (part.env_value == 0 && part.env_dest == 0 && (part.env_speed & 0x7f) == 0)
-            {
-                part.sub_phase = 0;
-                continue;
-            }
-
-            bool irq = false;
-
-            uint32_t volume;
-            uint32_t waverom_addr;
-            bool ag3_sel_sample_type;
-            bool ag1_phase_hi;
-
-            // IC19
-            {
-                bool env_speed_some_high = (part.env_speed & 0b01111111) != 0;
-                bool env_speed_inv = (part.env_speed & 0b10000000) != 0;
-
-                uint32_t adder1_a = part.env_value;
-                if (!partFlags.flags_0)
-                    adder1_a = 1 << 25;
-                uint32_t adder1_b = env_table[part.env_speed];
-                bool adder1_ci = env_speed_some_high && env_speed_inv;
-                if (adder1_ci)
-                    adder1_b |= 0x7f << 21;
-
-                uint32_t adder3_o = 1 + (adder1_a >> 20) + part.env_offset;
-                uint32_t adder3_of = adder3_o > 0xff;
-                adder3_o &= 0xff;
-
-                volume = ~(
-                    (partFlags.flags_0 ? ((adder1_a >> 14) & 0b111111) : 0) |
-                    ((adder3_o & 0b1111) << 6) |
-                    (adder3_of ? ((adder3_o & 0b11110000) << 6) : 0)
-                ) & 0x3fff;
-
-                uint32_t adder1_o = adder1_a + adder1_b + (adder1_ci ? 1 : 0);
-                uint32_t adder1_of = adder1_o > 0xfffffff;
-                adder1_o &= 0xfffffff;
-
-                uint32_t adder2_o = (adder1_o >> 20) + (~part.env_dest & 0xff) + 1;
-                uint32_t adder2_of = adder2_o > 0xff;
-
-                bool end_reached = env_speed_some_high && ((adder1_of != env_speed_inv) || (env_speed_inv != adder2_of));
-                irq |= end_reached;
-
-                part.env_value = end_reached ? (part.env_dest << 20) : adder1_o;
-            }
-
-            // IC9
-            {
-                uint32_t adder1 = (phase_exp_table[part.pitch_lut_i] + part.sub_phase) & 0xffffff;
-                uint32_t adder2 = 1 + (adder1 >> 16) + ((~part.wave_addr_loop) & 0xff);
-                bool adder2_co = adder2 > 0xff;
-                adder2 &= 0xff;
-                uint32_t adder1_and = !partFlags.flags_1 ? 0 : (adder1 & 0xffff);
-                adder1_and |= (!partFlags.flags_1 ? 0 : (adder2_co ? adder2 : (adder1 >> 16))) << 16;
-
-                part.sub_phase = adder1_and;
-                waverom_addr = (part.wave_addr_high << 11) | ((part.sub_phase >> 9) & 0x7ff);
-                // The wave ROMs hold 0x20000 samples (17 address bits); keep
-                // out-of-range addresses inside the tables instead of reading
-                // past them (garbage voice data used to crash the host).
-                waverom_addr &= 0x1ffff;
-
-                ag3_sel_sample_type = BIT(waverom_addr, 16) || BIT(waverom_addr, 15) || BIT(waverom_addr, 14) ||
-                                    !((BIT(waverom_addr, 13) && !BIT(waverom_addr, 11) && !BIT(waverom_addr, 12)) || !BIT(waverom_addr, 13));
-                ag1_phase_hi = (
-                    (BIT(part.pitch_lut_i, 15) && BIT(part.pitch_lut_i, 14)) ||
-                    (BIT(part.sub_phase, 23) || BIT(part.sub_phase, 22) || BIT(part.sub_phase, 21) || BIT(part.sub_phase, 20)) ||
-                    !partFlags.flags_1
-                );
-            }
-
-            // IC8
-            {
-                uint32_t waverom_pa = wave->samples_exp[waverom_addr];
-                uint32_t waverom_pb = wave->samples_delta[waverom_addr];
-                bool sign_pa = wave->samples_exp_sign[waverom_addr];
-                bool sign_pb = wave->samples_delta_sign[waverom_addr];
-                waverom_pa |= ag3_sel_sample_type ? 1 : 0;
-                waverom_pb |= ag3_sel_sample_type ? 0 : 1;
-
-                if (ag1_phase_hi)
-                    volume |= 0b1111 << 10;
-
-                uint32_t tmp_1, tmp_2;
-
-                uint32_t adder1_o = volume + waverom_pa;
-                bool adder1_co = adder1_o > 0x3fff;
-                adder1_o &= 0x3fff;
-                if (adder1_co)
-                    adder1_o |= 0x3c00;
-                tmp_1 = adder1_o;
-
-                uint32_t adder3_o = addr_table[(part.sub_phase >> 5) & 0xf] + (waverom_pb & 0x1ff);
-                bool adder3_of = adder3_o > 0x1ff;
-                adder3_o &= 0x1ff;
-                if (adder3_of)
-                    adder3_o |= 0x1e0;
-                
-                adder1_o = volume + (adder3_o << 5);
-                adder1_co = adder1_o > 0x3fff;
-                adder1_o &= 0x3fff;
-                if (adder1_co)
-                    adder1_o |= 0x3c00;
-                tmp_2 = adder1_o;
-                
-                int32_t exp_val1 = samples_exp_table[(16384 * sign_pa) + (1024 * (tmp_1 >> 10)) + (tmp_1 & 1023)];
-                int32_t exp_val2 = samples_exp_table[(16384 * sign_pb) + (1024 * (tmp_2 >> 10)) + (tmp_2 & 1023)];
-                if (sign_pa)
-                    exp_val1 = exp_val1 - 0x8000;
-                if (sign_pb)
-                    exp_val2 = exp_val2 - 0x8000;
-                int32_t exp_val = exp_val1 + exp_val2;
-                
-                // hack to prevent voices ringing when env value is 0, investigate
-                if (part.env_value != 0)
-                    result += exp_val;
-            }
-
-            if (irq && !m_irq_triggered)
-            {
-                m_irq_id = partI | (voiceI << 4);
-                m_irq_triggered = true;
-            }
-        }
+        m_irq_id = (uint8_t)((irq_lane % PARTS_PER_VOICE) | ((irq_lane / PARTS_PER_VOICE) << 4));
+        m_irq_triggered = true;
     }
-
     return result;
 }
 
@@ -422,8 +630,8 @@ void SoundChip::decode_wave_rom(WaveRom &out, const u8 *temp_ic5, const u8 *temp
             ((~ic6[descrambled_i] >> 7) & 1) << 0
         );
         bool exp_sign = (~ic7[descrambled_i] >> 3) & 1;
-        out.samples_exp[i] = exp_sample;
-        out.samples_exp_sign[i] = exp_sign;
+        out.s[i].exp = exp_sample;
+        out.s[i].exp_sign = exp_sign;
 
         uint16_t delta_sample = (
             ((~ic7[descrambled_i] >> 6) & 1) << 8 |
@@ -437,7 +645,8 @@ void SoundChip::decode_wave_rom(WaveRom &out, const u8 *temp_ic5, const u8 *temp
             ((~ic6[descrambled_i] >> 7) & 1) << 0
         );
         bool delta_sign = (ic6[descrambled_i] >> 1) & 1;
-        out.samples_delta[i] = delta_sample;
-        out.samples_delta_sign[i] = delta_sign;
+        out.s[i].delta = delta_sample;
+        out.s[i].delta_sign = delta_sign;
+        out.s[i].pad = 0;
     }
 }

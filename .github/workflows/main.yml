@@ -1,21 +1,28 @@
 # Based on https://github.com/OwlPlug/owlplug-scanner/blob/master/.github/workflows/main.yml
 name: RdPiano
 
-on: 
+on:
   push:
-    branches: 
+    branches:
       - '**'
-  # Releases are made on request only: Actions > RdPiano > Run workflow
-  # (on main) builds everything and publishes the "latest" prerelease.
+  # Releases are made on request only, in either of two ways:
+  # - merge a pull request that has the "release" label: the build of its
+  #   merge commit on main publishes the release;
+  # - Actions > RdPiano > Run workflow (on main).
   workflow_dispatch:
+
+env:
+  JUCE_VERSION: "8.0.15"
 
 jobs:
   # Renders fixed MIDI through the emulator and effects and fails if the
-  # output differs from librdpiano/test/golden.txt (see golden.cpp).
+  # output differs from librdpiano/test/golden.txt (see golden.cpp), once per
+  # sound-chip implementation. (The ARM64 build jobs run it too, with GCC and
+  # MSVC; the Linux x64 job with GCC.)
   sound-regression:
     runs-on: windows-2022
     steps:
-    - uses: actions/checkout@v3.3.0
+    - uses: actions/checkout@v4
     - name: "Build the sound-regression test"
       run: >
            clang++ -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS
@@ -24,20 +31,43 @@ jobs:
            rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
            -o golden.exe
       shell: bash
-    - name: "Compare the sound with the reference"
-      run: ./golden.exe --roms roms --check librdpiano/test/golden.txt
+    - name: "Compare the sound with the reference (scalar, SSE2, AVX2)"
+      run: |
+           for simd in scalar sse2 avx2; do
+             ./golden.exe --roms roms --check librdpiano/test/golden.txt --simd $simd
+           done
       shell: bash
+  # The same on ARM64 (Apple clang), where the sound chip runs on Neon.
+  sound-regression-arm64:
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v4
+    - name: "Build the sound-regression test"
+      run: >
+           clang++ -O2 -std=c++17 -ffp-contract=off
+           -I librdpiano/include -I rdpiano_juce/Source
+           librdpiano/test/golden.cpp librdpiano/src/mcu.cpp librdpiano/src/sound_chip.cpp
+           rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
+           -o golden
+      shell: bash
+    - name: "Compare the sound with the reference (scalar, Neon)"
+      run: |
+           for simd in scalar neon; do
+             ./golden --roms roms --check librdpiano/test/golden.txt --simd $simd
+           done
+      shell: bash
+
   build-win:
     runs-on: windows-2022
     steps:
-    - uses: actions/checkout@v3.3.0
+    - uses: actions/checkout@v4
       with:
         fetch-depth: 0
         submodules: recursive
-    - name: "Download Projucer"
+    - name: "Download JUCE and the Projucer"
       run: |
            cd rdpiano_juce
-           git clone -b 8.0.1 --depth 1 https://github.com/juce-framework/JUCE JUCE
+           git clone -b "$JUCE_VERSION" --depth 1 https://github.com/juce-framework/JUCE JUCE
            bash -ex ./build/download-projucer.sh
       shell: bash
       env:
@@ -45,24 +75,97 @@ jobs:
     - name: "Build RdPiano"
       run: sh -ex ./rdpiano_juce/build/build-win.sh
       shell: bash
+    - name: "Build the CLAP"
+      run: sh -ex ./rdpiano_juce/build/build-clap.sh -A x64
+      shell: bash
+    - name: "CLAP smoke test"
+      run: |
+           clang++ -O1 -std=c++17 -I rdpiano_juce/clap-juce-extensions/clap-libs/clap/include \
+             rdpiano_juce/Tests/clap_smoke.cpp -o clap_smoke.exe
+           ./clap_smoke.exe rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap
+      shell: bash
+    - name: "Package"
+      run: |
+           mkdir -p dist
+           D="$PWD/dist"
+           C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
+           cd rdpiano_juce/Builds/VisualStudio2022/x64/Release
+           7z a "$D/RdPiano-Windows-x64-VST3.zip" ./VST3/rdpiano_juce.vst3
+           7z a "$D/RdPiano-Windows-x64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
+           7z a "$D/RdPiano-Windows-x64-CLAP.zip" "$C"
+           7z a "$D/RdPiano-Windows-x64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
+      shell: bash
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
         name: RdPiano-win
-        path: |
-              ./rdpiano_juce/Builds/VisualStudio2022/x64/Release/VST3/rdpiano_juce.vst3
-              ./rdpiano_juce/Builds/VisualStudio2022/x64/Release/Standalone Plugin/rdpiano_juce.exe
-  build-osx:
-    runs-on: macos-13
+        path: dist/*.zip
+
+  # Windows on ARM (built natively: JUCE runs the plugin's manifest helpers
+  # after linking). Also runs the sound test built with MSVC for ARM64.
+  build-win-arm64:
+    runs-on: windows-11-arm
     steps:
-    - uses: actions/checkout@v3.3.0
+    - uses: actions/checkout@v4
       with:
         fetch-depth: 0
         submodules: recursive
-    - name: "Download Projucer"
+    - name: "Download JUCE and the Projucer"
       run: |
            cd rdpiano_juce
-           git clone -b 8.0.1 --depth 1 https://github.com/juce-framework/JUCE JUCE
+           git clone -b "$JUCE_VERSION" --depth 1 https://github.com/juce-framework/JUCE JUCE
+           bash -ex ./build/download-projucer.sh
+      shell: bash
+      env:
+        OS: windows
+    - name: "Build RdPiano"
+      run: ARCH=ARM64 sh -ex ./rdpiano_juce/build/build-win.sh
+      shell: bash
+    - name: "Build the CLAP"
+      run: >
+           sh -ex ./rdpiano_juce/build/build-clap.sh -A ARM64
+           "-DPLUGIN_LIBRARY_PATH=$PWD/rdpiano_juce/Builds/VisualStudio2022/ARM64/Release/Shared Code/rdpiano_juce.lib"
+      shell: bash
+    - name: "Sound regression (MSVC, scalar and Neon) and CLAP smoke test"
+      shell: cmd
+      run: |
+           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSDIR=%%i
+           call "%VSDIR%\VC\Auxiliary\Build\vcvarsarm64.bat" || exit /b 1
+           cl /nologo /O2 /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /Ilibrdpiano\include /Irdpiano_juce\Source librdpiano\test\golden.cpp librdpiano\src\mcu.cpp librdpiano\src\sound_chip.cpp rdpiano_juce\Source\lsp\spaced.cpp rdpiano_juce\Source\lsp\phaser.cpp /Fe:golden.exe || exit /b 1
+           golden.exe --roms roms --check librdpiano\test\golden.txt --simd scalar || exit /b 1
+           golden.exe --roms roms --check librdpiano\test\golden.txt --simd neon || exit /b 1
+           cl /nologo /O1 /EHsc /std:c++17 /Irdpiano_juce\clap-juce-extensions\clap-libs\clap\include rdpiano_juce\Tests\clap_smoke.cpp /Fe:clap_smoke.exe || exit /b 1
+           clap_smoke.exe rdpiano_juce\build-clap\rdpiano_juce_artefacts\Release\rdpiano_juce.clap || exit /b 1
+    - name: "Package"
+      run: |
+           mkdir -p dist
+           D="$PWD/dist"
+           C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
+           cd rdpiano_juce/Builds/VisualStudio2022/ARM64/Release
+           7z a "$D/RdPiano-Windows-ARM64-VST3.zip" ./VST3/rdpiano_juce.vst3
+           7z a "$D/RdPiano-Windows-ARM64-LV2.zip" "./LV2 Plugin/rdpiano_juce.lv2" '-xr!*.exp' '-xr!*.lib'
+           7z a "$D/RdPiano-Windows-ARM64-CLAP.zip" "$C"
+           7z a "$D/RdPiano-Windows-ARM64-Standalone.zip" "./Standalone Plugin/rdpiano_juce.exe"
+      shell: bash
+    - name: Upload Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: RdPiano-win-arm64
+        path: dist/*.zip
+
+  # Universal binaries (Apple Silicon and Intel), not signed with a
+  # Developer ID: macOS asks the user to allow them (see README).
+  build-osx:
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        submodules: recursive
+    - name: "Download JUCE and the Projucer"
+      run: |
+           cd rdpiano_juce
+           git clone -b "$JUCE_VERSION" --depth 1 https://github.com/juce-framework/JUCE JUCE
            bash -ex ./build/download-projucer.sh
       shell: bash
       env:
@@ -70,77 +173,164 @@ jobs:
     - name: "Build macOS"
       run: sh -ex ./rdpiano_juce/build/build-osx.sh
       shell: bash
-    - name: "zip macOS"
+    - name: "Build the CLAP"
+      run: sh -ex ./rdpiano_juce/build/build-clap.sh
+      shell: bash
+    - name: "CLAP smoke test"
       run: |
-           cd ./rdpiano_juce/Builds/MacOSX/build/Release/
-           zip -r rdpiano_juce.vst3.macOS.zip rdpiano_juce.vst3
-           zip -r rdpiano_juce.component.macOS.zip rdpiano_juce.component
-           zip -r rdpiano_juce.app.macOS.zip rdpiano_juce.app
-           cd -
+           clang++ -O1 -std=c++17 -I rdpiano_juce/clap-juce-extensions/clap-libs/clap/include \
+             rdpiano_juce/Tests/clap_smoke.cpp -o clap_smoke
+           ./clap_smoke rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap
+      shell: bash
+    - name: "Package"
+      run: |
+           mkdir -p dist
+           D="$PWD/dist"
+           C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
+           lipo -info "$C/Contents/MacOS/rdpiano_juce" || true
+           cd rdpiano_juce/Builds/MacOSX/build/Release
+           lipo -info rdpiano_juce.vst3/Contents/MacOS/rdpiano_juce || true
+           ditto -c -k --keepParent rdpiano_juce.vst3 "$D/RdPiano-macOS-Universal-VST3.zip"
+           ditto -c -k --keepParent rdpiano_juce.component "$D/RdPiano-macOS-Universal-AU.zip"
+           ditto -c -k --keepParent rdpiano_juce.lv2 "$D/RdPiano-macOS-Universal-LV2.zip"
+           ditto -c -k --keepParent "$C" "$D/RdPiano-macOS-Universal-CLAP.zip"
+           ditto -c -k --keepParent rdpiano_juce.app "$D/RdPiano-macOS-Universal-Standalone-and-AUv3.zip"
       shell: bash
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
         name: RdPiano-osx
-        path: |
-              ./rdpiano_juce/Builds/MacOSX/build/Release/rdpiano_juce.vst3.macOS.zip
-              ./rdpiano_juce/Builds/MacOSX/build/Release/rdpiano_juce.component.macOS.zip
-              ./rdpiano_juce/Builds/MacOSX/build/Release/rdpiano_juce.app.macOS.zip
+        path: dist/*.zip
+
+  # Linux x64 and ARM64 (Raspberry Pi 4/5, Asahi Linux, ARM laptops). JUCE has
+  # no ARM64 Projucer download, so the ARM64 job builds it from source.
   build-linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            simd: scalar sse2 avx2
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            simd: scalar neon
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
       - name: "Install Dependencies"
-        run: sudo apt update && sudo apt install -y libasound2-dev libjack-jackd2-dev libfontconfig1-dev libfreetype-dev libxcursor-dev libxinerama-dev libxrandr-dev
-      - name: "Download Projucer"
+        run: sudo apt update && sudo apt install -y libasound2-dev libjack-jackd2-dev libfontconfig1-dev libfreetype-dev libxcursor-dev libxinerama-dev libxrandr-dev libxml2-utils libcurl4-openssl-dev
+      # (-ffp-contract=off: GCC fuses multiply-adds on ARM64 by default, which
+      # changes the effects' floating-point results and so the hashes)
+      - name: "Sound regression (GCC)"
+        run: |
+          g++ -O2 -std=c++17 -ffp-contract=off -I librdpiano/include -I rdpiano_juce/Source \
+            librdpiano/test/golden.cpp librdpiano/src/mcu.cpp librdpiano/src/sound_chip.cpp \
+            rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp -o golden
+          for simd in ${{ matrix.simd }}; do
+            ./golden --roms roms --check librdpiano/test/golden.txt --simd $simd
+          done
+        shell: bash
+      - name: "Download JUCE and the Projucer"
         run: |
           cd rdpiano_juce
-          git clone -b 8.0.1 --depth 1 https://github.com/juce-framework/JUCE JUCE
-          bash -ex ./build/download-projucer.sh
+          git clone -b "$JUCE_VERSION" --depth 1 https://github.com/juce-framework/JUCE JUCE
+          if [ "${{ matrix.arch }}" = "ARM64" ]; then
+            make -C JUCE/extras/Projucer/Builds/LinuxMakefile CONFIG=Release -j"$(nproc)"
+            mkdir -p build/bin/JUCE
+            cp JUCE/extras/Projucer/Builds/LinuxMakefile/build/Projucer build/bin/JUCE/
+          else
+            bash -ex ./build/download-projucer.sh
+          fi
         shell: bash
         env:
           OS: linux
       - name: "Build RdPiano"
         run: sh -ex ./rdpiano_juce/build/build-linux.sh
         shell: bash
-      - name: "Zip Artifacts"
+      - name: "Build the CLAP"
+        run: sh -ex ./rdpiano_juce/build/build-clap.sh
+        shell: bash
+      - name: "CLAP smoke test"
         run: |
-          cd ./rdpiano_juce/Builds/LinuxMakefile/build/
-          zip -r rdpiano_juce.vst3.Linux.zip rdpiano_juce.vst3
-          zip -r rdpiano_juce.lv2.Linux.zip rdpiano_juce.lv2
-          cd -
+          g++ -O1 -std=c++17 -I rdpiano_juce/clap-juce-extensions/clap-libs/clap/include \
+            rdpiano_juce/Tests/clap_smoke.cpp -o clap_smoke -ldl
+          ./clap_smoke rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap
+        shell: bash
+      - name: "Package"
+        run: |
+          mkdir -p dist
+          D="$PWD/dist"
+          A="${{ matrix.arch }}"
+          C="$PWD/rdpiano_juce/build-clap/rdpiano_juce_artefacts/Release/rdpiano_juce.clap"
+          cd rdpiano_juce/Builds/LinuxMakefile/build
+          zip -r -y "$D/RdPiano-Linux-$A-VST3.zip" rdpiano_juce.vst3
+          zip -r -y "$D/RdPiano-Linux-$A-LV2.zip" rdpiano_juce.lv2
+          zip -j "$D/RdPiano-Linux-$A-CLAP.zip" "$C"
+          zip "$D/RdPiano-Linux-$A-Standalone.zip" rdpiano_juce
         shell: bash
       - name: "Upload Artifacts"
         uses: actions/upload-artifact@v4
         with:
-          name: RdPiano-linux
-          path: |
-            ./rdpiano_juce/Builds/LinuxMakefile/build/rdpiano_juce.vst3.Linux.zip
-            ./rdpiano_juce/Builds/LinuxMakefile/build/rdpiano_juce.lv2.Linux.zip
-            ./rdpiano_juce/Builds/LinuxMakefile/build/rdpiano_juce
+          name: RdPiano-linux-${{ matrix.arch }}
+          path: dist/*.zip
 
+  # On a push to main: was this the merge of a pull request labelled "release"?
+  release-check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.pr.outputs.release }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+                   --jq '[.[] | select(.merged_at != null) | .labels[].name] | join(" ")')
+          echo "labels of the merged pull request: $labels"
+          if [[ " $labels " == *" release "* ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Publishes every build as the "latest" pre-release (replacing the previous
+  # one), only if all builds and sound tests passed.
   release:
     name: "Release"
-    needs: [build-win, build-osx, build-linux]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: "ubuntu-latest"
+    needs: [sound-regression, sound-regression-arm64, build-win, build-win-arm64, build-osx, build-linux, release-check]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.sound-regression.result == 'success' &&
+      needs.sound-regression-arm64.result == 'success' &&
+      needs.build-win.result == 'success' &&
+      needs.build-win-arm64.result == 'success' &&
+      needs.build-osx.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || needs.release-check.outputs.release == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v3.3.0
       - name: Retrieve artifacts
         uses: actions/download-artifact@v4
         with:
-          path: ./rdpiano_juce/build
-          pattern: "*"
+          path: dist
+          pattern: RdPiano-*
           merge-multiple: true
-      - uses: "marvinpinto/action-automatic-releases@latest"
-        with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          prerelease: true
-          automatic_release_tag: latest
-          title: RdPiano Latest
-          files: |
-                 rdpiano_juce/build/**/*
-                 rdpiano_juce/build/**/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" 2>/dev/null || true
+          gh release create latest dist/*.zip --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title "RdPiano Latest" \
+            --notes "Built from $GITHUB_SHA (JUCE $JUCE_VERSION). Windows (x64 and ARM64), macOS (universal: Apple Silicon and Intel) and Linux (x64 and ARM64); VST3, CLAP, LV2 and standalone, plus AU and AUv3 on macOS. See the README for installation."

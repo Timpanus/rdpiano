@@ -63,6 +63,8 @@
         <GROUP id="{4841733A-2FA6-3B64-6697-19A463ECA7EC}" name="src">
           <FILE id="PJENE4" name="mcu.cpp" compile="1" resource="0" file="../librdpiano/src/mcu.cpp"/>
           <FILE id="KW8xd0" name="sound_chip.cpp" compile="1" resource="0" file="../librdpiano/src/sound_chip.cpp"/>
+          <FILE id="SkRnL4" name="sound_chip_kernel.inc" compile="0" resource="0"
+                file="../librdpiano/src/sound_chip_kernel.inc"/>
         </GROUP>
       </GROUP>
       <GROUP id="{5F344C4D-8974-0F43-24EF-59E1852B1A44}" name="resample">
@@ -92,6 +94,8 @@
     <MODULE id="juce_audio_plugin_client" showAllCode="1" useLocalCopy="0"
             useGlobalPath="0"/>
     <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_processors_headless" showAllCode="1" useLocalCopy="0"
+            useGlobalPath="0"/>
     <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
     <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
     <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
@@ -102,7 +106,7 @@
     <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
   </MODULES>
   <JUCEOPTIONS JUCE_STRICT_REFCOUNTEDPOINTER="1" JUCE_VST3_CAN_REPLACE_VST2="0"
-               JUCE_WEB_BROWSER="0" JUCE_USE_CURL="0" JUCE_JACK="1"/>
+               JUCE_WEB_BROWSER="0" JUCE_USE_CURL="0"/>
   <EXPORTFORMATS>
     <XCODE_MAC targetFolder="Builds/MacOSX">
       <CONFIGURATIONS>
@@ -124,6 +128,7 @@
         <MODULEPATH id="juce_audio_devices" path="./JUCE/modules"/>
         <MODULEPATH id="juce_audio_utils" path="./JUCE/modules"/>
         <MODULEPATH id="juce_animation" path="./JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="./JUCE/modules"/>
       </MODULEPATHS>
     </XCODE_MAC>
     <XCODE_IPHONE targetFolder="Builds/iOS">
@@ -146,9 +151,10 @@
         <MODULEPATH id="juce_gui_basics" path="./JUCE/modules"/>
         <MODULEPATH id="juce_gui_extra" path="./JUCE/modules"/>
         <MODULEPATH id="juce_dsp" path="./JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="./JUCE/modules"/>
       </MODULEPATHS>
     </XCODE_IPHONE>
-    <LINUX_MAKE targetFolder="Builds/LinuxMakefile" extraCompilerFlags="-fvisibility=hidden"
+    <LINUX_MAKE targetFolder="Builds/LinuxMakefile" extraDefs="JUCE_JACK=1" extraCompilerFlags="-fvisibility=hidden"
                 extraLinkerFlags="-fdata-sections -ffunction-sections -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,--strip-all">
       <CONFIGURATIONS>
         <CONFIGURATION isDebug="1" name="Debug" targetName="rdpiano_juce"/>
@@ -169,12 +175,13 @@
         <MODULEPATH id="juce_gui_basics" path="./JUCE/modules"/>
         <MODULEPATH id="juce_gui_extra" path="./JUCE/modules"/>
         <MODULEPATH id="juce_dsp" path="./JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="./JUCE/modules"/>
       </MODULEPATHS>
     </LINUX_MAKE>
     <VS2022 targetFolder="Builds/VisualStudio2022">
       <CONFIGURATIONS>
         <CONFIGURATION isDebug="1" name="Debug" targetName="rdpiano_juce"/>
-        <CONFIGURATION isDebug="0" name="Release" targetName="rdpiano_juce"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="rdpiano_juce" winArchitecture="x64,ARM64"/>
       </CONFIGURATIONS>
       <MODULEPATHS>
         <MODULEPATH id="juce_audio_plugin_client" path="./JUCE/modules"/>
@@ -190,6 +197,7 @@
         <MODULEPATH id="juce_audio_utils" path="./JUCE/modules"/>
         <MODULEPATH id="juce_audio_formats" path="./JUCE/modules"/>
         <MODULEPATH id="juce_audio_devices" path="./JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="./JUCE/modules"/>
       </MODULEPATHS>
     </VS2022>
   </EXPORTFORMATS>

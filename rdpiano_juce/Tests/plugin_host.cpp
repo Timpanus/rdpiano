@@ -180,8 +180,19 @@ int main(int argc, char **argv) {
   }
   mf.convertTimestampTicksToSeconds();
   juce::MidiMessageSequence seq;
-  for (int t = 0; t < mf.getNumTracks(); t++)
-    seq.addSequence(*mf.getTrack(t), 0.0);
+  for (int t = 0; t < mf.getNumTracks(); t++) {
+    // Within a track, put note-offs before note-ons at the same time, as
+    // MidiFile did up to JUCE 8.0.1 (later versions only reorder a note-off
+    // and note-on of the same key), so renders do not depend on the JUCE
+    // version. Events at equal times keep their order when added.
+    std::vector<juce::MidiMessage> ev;
+    for (auto *e : *mf.getTrack(t)) ev.push_back(e->message);
+    std::stable_sort(ev.begin(), ev.end(), [](const juce::MidiMessage &a, const juce::MidiMessage &b) {
+      if (a.getTimeStamp() != b.getTimeStamp()) return a.getTimeStamp() < b.getTimeStamp();
+      return a.isNoteOff() && b.isNoteOn();
+    });
+    for (auto &m : ev) seq.addEvent(m);
+  }
   // NB: no updateMatchedPairs() - it would insert note-offs between
   // overlapping note-ons of the same key and hide that case.
 
@@ -203,7 +214,7 @@ int main(int argc, char **argv) {
       void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor *, int) override { ends++; }
     } counter;
     p->addListener(&counter);
-    auto *ed = static_cast<RdPiano_juceAudioProcessorEditor *>(p->createEditor());
+    auto *ed = static_cast<RdPiano_juceAudioProcessorEditor *>(p->createEditorAndMakeActive());
     auto report = [&](const char *what) {
       printf("  %-44s gestures begun %d, ended %d, value changes %d\n", what,
              counter.begins, counter.ends, counter.changes);
@@ -420,7 +431,7 @@ int main(int argc, char **argv) {
     for (int v = 0; v < 16; v++) {
       int lv = 0, dst = 0, spd = 0;
       for (int q = 0; q < 10; q++) {
-        auto &pt = m->sound_chip.m_parts[v][q];
+        auto pt = m->sound_chip.part_state(v, q);
         if ((int)(pt.env_value >> 20) >= lv) {
           lv = pt.env_value >> 20; dst = pt.env_dest; spd = pt.env_speed;
         }
