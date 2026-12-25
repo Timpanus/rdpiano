@@ -52,9 +52,12 @@ public:
 	s32 generate_next_sample(bool sampleRate32 = false);
 	// Run the CPU for one sample period: the real cycle budget of the 2 MHz
 	// HD63701 (100 cycles at 20 kHz, 62.5 at 32 kHz) when cycle_accurate is
-	// set, otherwise a fixed number of instructions (the original behaviour).
+	// set (the default), otherwise a fixed number of instructions (the
+	// original behaviour, which runs the firmware 3 to 5 times too fast for
+	// the sound chip: its timed waits, such as the fade before a voice steal,
+	// end too early and the steal clicks).
 	void run_sample_period(bool sampleRate32);
-	bool cycle_accurate = false;
+	bool cycle_accurate = true;
 	bool current_sample_rate = false;
 
 	void sendMidiCmd(u8 cmd, u8 data1, u8 data2);
