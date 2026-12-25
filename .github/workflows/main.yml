@@ -24,8 +24,30 @@ jobs:
            rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
            -o golden.exe
       shell: bash
-    - name: "Compare the sound with the reference"
-      run: ./golden.exe --roms roms --check librdpiano/test/golden.txt
+    - name: "Compare the sound with the reference (each sound-chip implementation)"
+      run: |
+           for simd in scalar sse2 avx2; do
+             ./golden.exe --roms roms --check librdpiano/test/golden.txt --simd $simd
+           done
+      shell: bash
+  # The same on ARM64, where the sound chip runs on Neon.
+  sound-regression-arm64:
+    runs-on: macos-14
+    steps:
+    - uses: actions/checkout@v3.3.0
+    - name: "Build the sound-regression test"
+      run: >
+           clang++ -O2 -std=c++17 -ffp-contract=off
+           -I librdpiano/include -I rdpiano_juce/Source
+           librdpiano/test/golden.cpp librdpiano/src/mcu.cpp librdpiano/src/sound_chip.cpp
+           rdpiano_juce/Source/lsp/spaced.cpp rdpiano_juce/Source/lsp/phaser.cpp
+           -o golden
+      shell: bash
+    - name: "Compare the sound with the reference (each sound-chip implementation)"
+      run: |
+           for simd in scalar neon; do
+             ./golden --roms roms --check librdpiano/test/golden.txt --simd $simd
+           done
       shell: bash
   build-win:
     runs-on: windows-2022

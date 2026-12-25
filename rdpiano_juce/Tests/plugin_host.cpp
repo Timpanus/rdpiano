@@ -420,7 +420,7 @@ int main(int argc, char **argv) {
     for (int v = 0; v < 16; v++) {
       int lv = 0, dst = 0, spd = 0;
       for (int q = 0; q < 10; q++) {
-        auto &pt = m->sound_chip.m_parts[v][q];
+        auto pt = m->sound_chip.part_state(v, q);
         if ((int)(pt.env_value >> 20) >= lv) {
           lv = pt.env_value >> 20; dst = pt.env_dest; spd = pt.env_speed;
         }

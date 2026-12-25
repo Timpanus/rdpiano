@@ -330,16 +330,16 @@ struct Sim {
     double t = simT;
     if (t < traceFrom) {
       for (int p = 0; p < 10; p++)
-        snap[p] = {sc.m_parts[v][p].env_dest, sc.m_parts[v][p].env_speed};
+        snap[p] = {sc.part_state(v, p).env_dest, sc.part_state(v, p).env_speed};
       return;
     }
     u16 now = (u16)mcu->m_pc.d;
     if (now == 0xED1A && (sc.m_irq_id >> 4) == v)
       printf("    t=%.5f IRQ taken  voice %d part %d  (env lvl %u dst %u spd %02X)\n",
              t, v, sc.m_irq_id & 15,
-             sc.m_parts[v][sc.m_irq_id & 15].env_value >> 20,
-             sc.m_parts[v][sc.m_irq_id & 15].env_dest,
-             sc.m_parts[v][sc.m_irq_id & 15].env_speed);
+             sc.part_state(v, sc.m_irq_id & 15).env_value >> 20,
+             sc.part_state(v, sc.m_irq_id & 15).env_dest,
+             sc.part_state(v, sc.m_irq_id & 15).env_speed);
     if (now == 0xED00 && (mcu->ram[0xD0] >> 4) == v)
       printf("    t=%.5f IRQ -> STOP-VOICE path, part %d, cnt70 %d\n", t,
              mcu->ram[0xD0] & 15, mcu->ram[0x70 + v]);
@@ -362,7 +362,7 @@ struct Sim {
       }
     }
     for (int p = 0; p < 10; p++) {
-      auto &pt = sc.m_parts[v][p];
+      auto pt = sc.part_state(v, p);
       if (pt.env_dest != snap[p].dest || pt.env_speed != snap[p].speed) {
         printf("    t=%.5f pc=%04X part %d env dst %3u->%3u spd %02X->%02X  "
                "(lvl %u) cnt70=%d flg=%02X key=%d\n",
@@ -395,7 +395,7 @@ struct Sim {
     for (int v = 0; v < 16; v++) {
       int lv = 0;
       for (int q = 0; q < 10; q++)
-        lv = std::max<int>(lv, (int)(mcu->sound_chip.m_parts[v][q].env_value >> 20));
+        lv = std::max<int>(lv, (int)(mcu->sound_chip.part_state(v, q).env_value >> 20));
       if (lv) printf(" %3d:%3d/%02X", mcu->ram[0x30 + v], lv, mcu->ram[0x50 + v]);
       else printf("     .     ");
     }
@@ -439,7 +439,7 @@ struct Sim {
         // is silent (what a listener hears as a needless cut-off)
         auto audible = [&](int v) {
           for (int q = 0; q < 10; q++)
-            if (mcu->sound_chip.m_parts[v][q].env_value >> 20) return true;
+            if (mcu->sound_chip.part_state(v, q).env_value >> 20) return true;
           return false;
         };
         int chosen = mcu->ram[0x91] & 15;
@@ -568,7 +568,7 @@ struct Sim {
   int voiceLevel(int v) const {
     int lv = 0;
     for (int p = 0; p < 10; p++) {
-      auto &part = mcu->sound_chip.m_parts[v][p];
+      auto part = mcu->sound_chip.part_state(v, p);
       int e = (int)(part.env_value >> 20);
       if (e > lv) lv = e;
     }
@@ -579,7 +579,7 @@ struct Sim {
   // that holds its level or heads for a non-zero target.
   bool voiceFading(int v) const {
     for (int p = 0; p < 10; p++) {
-      auto &part = mcu->sound_chip.m_parts[v][p];
+      auto part = mcu->sound_chip.part_state(v, p);
       if ((part.env_value >> 20) == 0) continue;
       bool moving = (part.env_speed & 0x7f) != 0;
       bool down = (part.env_speed & 0x80) != 0;
@@ -590,7 +590,7 @@ struct Sim {
   int voiceDest(int v) const {
     int lv = 0;
     for (int p = 0; p < 10; p++)
-      lv = std::max<int>(lv, mcu->sound_chip.m_parts[v][p].env_dest);
+      lv = std::max<int>(lv, mcu->sound_chip.part_state(v, p).env_dest);
     return lv;
   }
   u8 ram(int a) const { return mcu->ram[a]; }

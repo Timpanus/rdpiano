@@ -14,6 +14,7 @@ This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs an
 - **Host automation** of the volume and dial controls records properly.
 - **Optional patch levelling** ("Level Patches", off by default) evens out loudness across the 16 patches.
 - **MK-80 patches run on the MK-80's own firmware**, with its Punch, Tightness, Body, Brightness and Stretch controls.
+- **Lower CPU load.** The sound chip's emulation, about three quarters of the work, uses SIMD: SSE2 or AVX2 (chosen at run time) on x86, where it runs 2–4.5 times faster, and Neon on ARM. The output is identical to the plain C++ version.
 - **Tests:** a stuck-note harness, and a sound-regression test that runs in CI.
 
 Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis works, derived from the firmware and ROMs: [docs/sa_synthesis.md](docs/sa_synthesis.md). The download links below are for the original project's builds, which don't include these changes.
