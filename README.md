@@ -15,29 +15,36 @@ This fork of [giulioz/rdpiano](https://github.com/giulioz/rdpiano) fixes bugs an
 - **Optional patch levelling** ("Level Patches", off by default) evens out loudness across the 16 patches.
 - **MK-80 patches run on the MK-80's own firmware**, with its Punch, Tightness, Body, Brightness and Stretch controls.
 - **Lower CPU load.** The sound chip's emulation, about three quarters of the work, uses SIMD: SSE2 or AVX2 (chosen at run time) on x86, where it runs 2–4.5 times faster, and Neon on ARM. The output is identical to the plain C++ version.
-- **Builds for more platforms and formats:** Windows x64, macOS (one universal build for Apple Silicon and Intel) and Linux x64, as VST3, LV2 and standalone, plus AU and AUv3 on macOS. Built with JUCE 8.0.15.
+- **Builds for more platforms and formats:** Windows and Linux on x64 and ARM64, and macOS (one universal build for Apple Silicon and Intel), as VST3, CLAP, LV2 and standalone, plus AU and AUv3 on macOS. Built with JUCE 8.0.15; CLAP through [clap-juce-extensions](https://github.com/free-audio/clap-juce-extensions).
 - **Tests:** a stuck-note harness, and a sound-regression test that runs in CI for every implementation of the sound chip.
 
 Details are in [repro_midi/README.md](repro_midi/README.md). How SA synthesis works, derived from the firmware and ROMs: [docs/sa_synthesis.md](docs/sa_synthesis.md).
 
 ## Downloads (this fork)
 
-All builds are on the [latest release](https://github.com/Timpanus/rdpiano/releases/tag/latest) page. Unzip the file and copy what is inside to the folder shown.
+All builds are on the [latest release](https://github.com/Timpanus/rdpiano/releases/tag/latest) page, one zip per platform and format, for example `RdPiano-Windows-x64-VST3.zip`:
 
-| Platform | Format | File | Install to |
+| Platform | Formats |
+|---|---|
+| Windows x64 | VST3, CLAP, LV2, Standalone |
+| Windows ARM64 | VST3, CLAP, LV2, Standalone |
+| macOS, universal (Apple Silicon and Intel) | VST3, AU, CLAP, LV2, Standalone-and-AUv3 |
+| Linux x64 | VST3, CLAP, LV2, Standalone |
+| Linux ARM64 (Raspberry Pi 4/5, Asahi Linux, ARM laptops) | VST3, CLAP, LV2, Standalone |
+
+Pick the build that matches your DAW rather than your computer: on Windows on ARM, an x64 DAW running under emulation needs the x64 plugin.
+
+Unzip and copy what is inside to:
+
+| Format | Windows | macOS | Linux |
 |---|---|---|---|
-| Windows x64 | VST3 | `RdPiano-Windows-x64-VST3.zip` | `C:\Program Files\Common Files\VST3` |
-| | LV2 | `RdPiano-Windows-x64-LV2.zip` | `%APPDATA%\LV2` |
-| | Standalone | `RdPiano-Windows-x64-Standalone.zip` | anywhere |
-| macOS (Apple Silicon and Intel) | VST3 | `RdPiano-macOS-Universal-VST3.zip` | `~/Library/Audio/Plug-Ins/VST3` |
-| | AU | `RdPiano-macOS-Universal-AU.zip` | `~/Library/Audio/Plug-Ins/Components` |
-| | LV2 | `RdPiano-macOS-Universal-LV2.zip` | `~/Library/Audio/Plug-Ins/LV2` |
-| | Standalone and AUv3 | `RdPiano-macOS-Universal-Standalone-and-AUv3.zip` | `/Applications` (the AUv3 is inside the app) |
-| Linux x64 | VST3 | `RdPiano-Linux-x64-VST3.zip` | `~/.vst3` |
-| | LV2 | `RdPiano-Linux-x64-LV2.zip` | `~/.lv2` |
-| | Standalone | `RdPiano-Linux-x64-Standalone.zip` | anywhere |
+| VST3 | `C:\Program Files\Common Files\VST3` | `~/Library/Audio/Plug-Ins/VST3` | `~/.vst3` |
+| CLAP | `C:\Program Files\Common Files\CLAP` | `~/Library/Audio/Plug-Ins/CLAP` | `~/.clap` |
+| LV2 | `%APPDATA%\LV2` | `~/Library/Audio/Plug-Ins/LV2` | `~/.lv2` |
+| AU | | `~/Library/Audio/Plug-Ins/Components` | |
+| Standalone | anywhere | `/Applications` (the AUv3 is inside the app) | anywhere |
 
-**Windows:** if the plugin does not load, install the [Visual C++ 2015–2022 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+**Windows:** if the plugin does not load, install the [Visual C++ 2015–2022 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) for the same architecture as the plugin (x64 or ARM64).
 
 **macOS:** the builds are not signed with an Apple Developer ID, so macOS blocks them at first. After copying, clear the quarantine flag in Terminal, for example for the AU:
 
@@ -45,7 +52,7 @@ All builds are on the [latest release](https://github.com/Timpanus/rdpiano/relea
 xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/rdpiano_juce.component
 ```
 
-Do the same for the other formats you install (`rdpiano_juce.vst3`, `rdpiano_juce.lv2`, `rdpiano_juce.app`).
+Do the same for the other formats you install (`rdpiano_juce.vst3`, `rdpiano_juce.clap`, `rdpiano_juce.lv2`, `rdpiano_juce.app`).
 
 The download links further down are for the original project's builds, which don't include these changes.
 
@@ -85,7 +92,7 @@ More info on this guide: https://www.osirisguitar.com/2020/04/01/how-to-make-uns
 
 ## Content
 
-- **rdpiano_juce**: a plugin (VST3/AU/LV2/standalone) version of the emulator, to be used with DAWs
+- **rdpiano_juce**: a plugin (VST3/CLAP/AU/LV2/standalone) version of the emulator, to be used with DAWs
 - **librdpiano**: a dependency-free version of the emulator, to be used as a library in other software, also builds a test standalone app with SDL
 - **re_stuff**: tooling used during the reverse engineering process, mostly for educational purposes
 
@@ -97,7 +104,7 @@ More info on this guide: https://www.osirisguitar.com/2020/04/01/how-to-make-uns
 - Generate the version you need (Visual Studio for Windows, iOS, MacOS, Linux Makefile)
 - use your IDE of choice (Visual Studio/XCode) or `make` to build
 
-`rdpiano_juce/build/build-win.sh`, `build-osx.sh` and `build-linux.sh` do all of this, as CI does.
+`rdpiano_juce/build/build-win.sh` (`ARCH=ARM64` for Windows on ARM, built on an ARM64 machine), `build-osx.sh` and `build-linux.sh` do all of this, as CI does. The CLAP is built afterwards with CMake from the same shared code: `rdpiano_juce/build/build-clap.sh` (see `rdpiano_juce/CMakeLists.txt`).
 
 In this fork, releases are published by CI as the `latest` release, never automatically on a plain push: either merge a pull request that has the `release` label, or run the workflow by hand (Actions > RdPiano > Run workflow, on `main`). A release is only published if every build and sound test passes.
 

@@ -12,3 +12,7 @@ out.v
 points.csv
 .vscode
 JUCE
+
+# CLAP build (rdpiano_juce/CMakeLists.txt)
+rdpiano_juce/clap-juce-extensions/
+rdpiano_juce/build-clap/
