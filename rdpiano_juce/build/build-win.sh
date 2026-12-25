@@ -17,12 +17,14 @@ echo "$MSBUILD_EXE"
 # The project asks for the VS2022 tools (v143: MSVC 14.30 to 14.4x). A
 # machine with only a newer Visual Studio (GitHub's windows-11-arm image has
 # only VS 2026) builds with the newest toolset it has instead. (Newer Visual
-# Studios list v143 in MSBuild even without its compilers, so look for those.)
+# Studios list v143 in MSBuild even without its compilers for this machine,
+# so look for those.)
 VS_DIR=$("$VS_WHERE" -latest -property installationPath | tr -d '\r')
 VS_DIR=$(cygpath -u "$VS_DIR" 2>/dev/null || echo "$VS_DIR")
+if [ "$ARCH" = "ARM64" ]; then CL_DIR=bin/HostARM64/arm64; else CL_DIR=bin/Hostx64/x64; fi
 HAS_V143=""
 for d in "$VS_DIR"/VC/Tools/MSVC/14.3* "$VS_DIR"/VC/Tools/MSVC/14.4*; do
-  [ -d "$d" ] && HAS_V143=yes
+  [ -f "$d/$CL_DIR/cl.exe" ] && HAS_V143=yes
 done
 TOOLSETS=""
 for d in "$VS_DIR"/MSBuild/Microsoft/VC/v*/Platforms/"$ARCH"/PlatformToolsets/v1*; do
